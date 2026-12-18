@@ -2113,12 +2113,22 @@ var windows: [String: WindowState] = [:]
         // The on-screen signal comes straight out of this tick's CGWindowList
         // snapshot — the one field the poll must sample fresh, since
         // window.isHidden latches at discovery and is never updated here.
+        // If CGWindowList confirms the window is currently on-screen, clear a
+        // stale `isHidden = true` latch (e.g. a window discovered while its
+        // space was temporarily inactive behind a fullscreen overlay at startup).
+        // Never set `isHidden = true` when off-screen here, because windows on
+        // inactive spaces report kCGWindowIsOnscreen != 1 and must stay tiled.
+        let isOnScreen = (windowInfo["kCGWindowIsOnscreen"] as? Int) == 1
+        if isOnScreen && !window.isMinimized && window.isHidden {
+            window.isHidden = false
+        }
+
         window.displayUUID = computeDisplayUUID(for: window)
         if let spaces = batchedSpaces?[windowID] {
             deriveSpaceFromDisplay(
                 for: &window,
                 originalSpaces: spaces,
-                isOnScreen: (windowInfo["kCGWindowIsOnscreen"] as? Int) == 1
+                isOnScreen: isOnScreen
             )
         }
 

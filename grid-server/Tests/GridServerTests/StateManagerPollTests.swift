@@ -441,6 +441,56 @@ final class StateManagerPollTests: XCTestCase {
         XCTAssertTrue(gate.tryBegin())
         gate.end()
     }
+
+    // MARK: - Stale isHidden Latch Clearing
+
+    func testPollClearsStaleIsHiddenWhenWindowIsOnScreen() async {
+        let sm = StateManager.shared
+        await sm._test_resetPollState()
+
+        var win = WindowState(id: 601)
+        win.pid = 42
+        win.role = "AXWindow"
+        win.subrole = "AXStandardWindow"
+        win.isHidden = true
+        win.isMinimized = false
+        await sm._test_setState(makeBaseState(pids: [42], windows: [win]))
+
+        let windowList = [makeCGWindowInfo(wid: 601, pid: 42, isOnScreen: true)]
+        await sm._test_applyPollResults(
+            windowList,
+            batchedSpaces: [601: [10]],
+            now: 10_000.0,
+            axFetcher: { _ in [:] }
+        )
+
+        let updated = await sm.getState().windows["601"]
+        XCTAssertEqual(updated?.isHidden, false, "On-screen non-minimized window must clear stale isHidden latch")
+    }
+
+    func testPollDoesNotHideOffScreenInactiveSpaceWindow() async {
+        let sm = StateManager.shared
+        await sm._test_resetPollState()
+
+        var win = WindowState(id: 602)
+        win.pid = 42
+        win.role = "AXWindow"
+        win.subrole = "AXStandardWindow"
+        win.isHidden = false
+        win.isMinimized = false
+        await sm._test_setState(makeBaseState(pids: [42], windows: [win]))
+
+        let windowList = [makeCGWindowInfo(wid: 602, pid: 42, isOnScreen: false)]
+        await sm._test_applyPollResults(
+            windowList,
+            batchedSpaces: [602: [20]],
+            now: 10_000.0,
+            axFetcher: { _ in [:] }
+        )
+
+        let updated = await sm.getState().windows["602"]
+        XCTAssertEqual(updated?.isHidden, false, "Off-screen inactive-space window must stay isHidden == false")
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {
