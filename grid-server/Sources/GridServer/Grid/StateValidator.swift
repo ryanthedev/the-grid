@@ -13,6 +13,38 @@ import ApplicationServices
 
 actor StateValidator {
 
+    // MARK: - In-Flight Slot Gate
+
+    // Synchronous lock-protected gate so the DispatchSourceTimer callback can
+    // check-and-claim the single validation slot on its GCD queue BEFORE
+    // spawning a Task or calling stateProvider.getState(). Without this, a
+    // slow validate() lets every 30s timer tick spawn a Task holding a full
+    // WindowManagerState snapshot in the actor mailbox.
+    private final class InFlightGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count: Int = 0
+
+        /// Atomically claim the slot iff idle. Used by the periodic timer.
+        func tryClaim() -> Bool {
+            lock.withLock {
+                guard count == 0 else { return false }
+                count = 1
+                return true
+            }
+        }
+
+        /// Mark a direct validate() call (e.g. system wake) as in-flight so
+        /// periodic timer ticks skip while it runs.
+        func enter() {
+            lock.withLock { count += 1 }
+        }
+
+        /// Release a previously claimed or entered slot.
+        func leave() {
+            lock.withLock { count = max(0, count - 1) }
+        }
+    }
+
     // MARK: - Properties
 
     private weak var gridState: GridState?
@@ -23,8 +55,28 @@ actor StateValidator {
 
     private var timer: DispatchSourceTimer?
 
-    // Validation interval: 30 seconds
-    private let validationInterval: TimeInterval = 30.0
+    // Dedicated non-cooperative queue for blocking AXWindowOracle.windowIDs
+    // calls so a beachballing app cannot stall Swift's cooperative thread pool.
+    private static let axQueryQueue = DispatchQueue(
+        label: "com.thegrid.statevalidator.ax",
+        qos: .utility
+    )
+
+    // In-flight overlap guard (nonisolated via let on Sendable helper).
+    private let inFlightGate = InFlightGate()
+
+    // Validation interval: 30 seconds by default (injectable for tests).
+    private let validationInterval: TimeInterval
+    private let timerLeeway: DispatchTimeInterval
+
+    // Injectable AX oracle for unit tests (defaults to live AXWindowOracle).
+    private let axWindowIDsProvider: @Sendable (pid_t) -> Set<UInt32>?
+
+    // Per-tick validate.start / validate.end debug logging. Off by default
+    // because unconditional per-tick start/end accounted for 30.8% of server
+    // logs; when false, validate.end is emitted only on ticks that prune or
+    // deduplicate state.
+    private let debugLogging: Bool
 
     // Track consecutive AX-orphan detections per window.
     // A window must be orphaned for 2+ consecutive cycles before pruning
@@ -36,6 +88,7 @@ actor StateValidator {
     // HeartbeatScheduler to emit `srv.alive` at a 60s cadence for memory-growth
     // correlation on crashes.
     private var heartbeatTickCount: Int = 0
+    private var lastHeartbeatAt: TimeInterval?
 
     // Paused: when true, validate(wmState:) early-returns without running any
     // prune passes. Toggled by pause()/resume() in response to system sleep
@@ -45,10 +98,31 @@ actor StateValidator {
 
     // MARK: - Initialization
 
-    init(gridState: GridState, stateProvider: any StateProvider, connectionID: Int32) {
+    init(
+        gridState: GridState,
+        stateProvider: any StateProvider,
+        connectionID: Int32,
+        validationInterval: TimeInterval = 30.0,
+        timerLeeway: DispatchTimeInterval? = nil,
+        debugLogging: Bool = ProcessInfo.processInfo.environment["THEGRID_VALIDATE_DEBUG"] == "1",
+        axWindowIDsProvider: (@Sendable (pid_t) -> Set<UInt32>?)? = nil
+    ) {
         self.gridState = gridState
         self.stateProvider = stateProvider
         self.connectionID = connectionID
+        self.validationInterval = validationInterval
+        if let timerLeeway {
+            self.timerLeeway = timerLeeway
+        } else {
+            let leewayMs = min(5000, max(1, Int(validationInterval * 1000.0 / 6.0)))
+            self.timerLeeway = .milliseconds(leewayMs)
+        }
+        self.debugLogging = debugLogging
+        self.axWindowIDsProvider = axWindowIDsProvider ?? { AXWindowOracle.windowIDs(pid: $0) }
+    }
+
+    deinit {
+        timer?.cancel()
     }
 
     // MARK: - Public API
@@ -135,8 +209,17 @@ actor StateValidator {
         return paused
     }
 
+    // _test_pruneAXOrphanedWindows: invoke the AX pruning pass directly without
+    // running SLSGetWindowBounds in pruneDeadWindows (which rejects synthetic wids).
+    @discardableResult
+    func _test_pruneAXOrphanedWindows(wmState: WindowManagerState) async -> Int {
+        return await pruneAXOrphanedWindows(wmState: wmState)
+    }
+
     // start() -- called once from main.swift after all components are wired.
     // Creates a repeating background timer that fires validate() every 30 seconds.
+    // Overlapping ticks are skipped (logged as `validate.skip.busy`) rather than
+    // queued, and stateProvider.getState() is fetched only after claiming the slot.
     func start() {
         let queue = DispatchQueue(label: "com.thegrid.statevalidator", qos: .utility)
         let source = DispatchSource.makeTimerSource(queue: queue)
@@ -144,15 +227,20 @@ actor StateValidator {
         source.schedule(
             deadline: .now() + validationInterval,
             repeating: validationInterval,
-            leeway: .seconds(5)
+            leeway: timerLeeway
         )
 
         source.setEventHandler { [weak self] in
             guard let self else { return }
+            guard self.inFlightGate.tryClaim() else {
+                jlog("validate.skip.busy")
+                return
+            }
             Task {
+                defer { self.inFlightGate.leave() }
                 guard let stateProvider = await self.stateProvider else { return }
                 let wmState = await stateProvider.getState()
-                await self.validate(wmState: wmState)
+                await self.runValidate(wmState: wmState)
             }
         }
 
@@ -162,39 +250,70 @@ actor StateValidator {
         jlog("validate.timer.start", data: ["intervalSeconds": validationInterval])
     }
 
-    // validate(wmState:) -- called on wake and periodically.
-    // Runs all three pruning passes in sequence. All mutations go through
-    // GridState actor calls so this does not block the caller's thread.
+    // stop() -- cancel the periodic validation timer (used by tests / shutdown).
+    func stop() {
+        timer?.cancel()
+        timer = nil
+    }
+
+    // validate(wmState:) -- called on wake and directly by tests.
+    // Marks the validator busy while running so periodic timer ticks skip
+    // instead of overlapping with wake validation.
+    func validate(wmState: WindowManagerState) async {
+        inFlightGate.enter()
+        defer { inFlightGate.leave() }
+        await runValidate(wmState: wmState)
+    }
+
+    // runValidate(wmState:) -- core validation pass executed under the
+    // in-flight gate. Runs all four pruning/dedup passes in sequence.
     //
     // When paused (system asleep or screen locked), returns immediately
     // after emitting one `validate.skip.paused` jlog. AX queries during
     // these states return reduced window lists that previously caused
     // pruneAXOrphanedWindows to false-positive prune real windows.
-    func validate(wmState: WindowManagerState) async {
+    private func runValidate(wmState: WindowManagerState) async {
         if paused {
             jlog("validate.skip.paused")
             return
         }
 
-        jlog("validate.start")
+        if debugLogging {
+            jlog("validate.start")
+        }
 
-        await pruneDeadWindows(wmState: wmState)
-        await pruneAXOrphanedWindows(wmState: wmState)
-        await deduplicateWindows(wmState: wmState)
-        await pruneDeadSpaces(wmState: wmState)
+        let deadPruned = await pruneDeadWindows(wmState: wmState)
+        let axPruned = await pruneAXOrphanedWindows(wmState: wmState)
+        let deduped = await deduplicateWindows(wmState: wmState)
+        let spacesPruned = await pruneDeadSpaces(wmState: wmState)
 
-        jlog("validate.end")
+        let totalChanges = deadPruned + axPruned + deduped + spacesPruned
+        if debugLogging || totalChanges > 0 {
+            let summary: [String: Any]? = totalChanges > 0 ? [
+                "dead": deadPruned,
+                "axOrphan": axPruned,
+                "dedup": deduped,
+                "spaces": spacesPruned,
+            ] : nil
+            jlog("validate.end", data: summary)
+        }
 
         // Heartbeat: emit every other tick (60s cadence at 30s validator
-        // cadence). Primary purpose is ruling in/out heap growth on crashes.
+        // cadence), guarded by a minimum interval so rapid direct validate()
+        // calls can never burst srv.alive faster than the configured cadence.
         heartbeatTickCount += 1
         if HeartbeatScheduler.shouldEmit(tickCount: heartbeatTickCount) {
-            jlog("srv.alive", data: [
-                "heap_mb": Int(HeapReader.readHeapMb()),
-                "focused_wid": Int(wmState.metadata.focusedWindowID ?? 0),
-                "displays": wmState.displays.count,
-                "total_wins": wmState.windows.count,
-            ])
+            let now = Date().timeIntervalSinceReferenceDate
+            let minHeartbeatInterval = validationInterval * 1.5
+            if lastHeartbeatAt == nil || (now - lastHeartbeatAt!) >= minHeartbeatInterval {
+                lastHeartbeatAt = now
+                jlog("srv.alive", data: [
+                    "heap_mb": Int(HeapReader.readHeapMb()),
+                    "focused_wid": Int(wmState.metadata.focusedWindowID ?? 0),
+                    "displays": wmState.displays.count,
+                    "total_wins": wmState.windows.count,
+                ])
+            }
         }
     }
 
@@ -202,10 +321,11 @@ actor StateValidator {
 
     // pruneDeadWindows -- remove windows that no longer exist in SkyLight.
     // Skips minimized windows since SLSGetWindowBounds returns success for them.
-    private func pruneDeadWindows(wmState: WindowManagerState) async {
-        guard let gridState else { return }
+    private func pruneDeadWindows(wmState: WindowManagerState) async -> Int {
+        guard let gridState else { return 0 }
 
         let allTrackedIDs = await gridState.getAllWindowIDs()
+        var pruned = 0
 
         for windowID in allTrackedIDs {
             // Guard: skip minimized windows -- SLSGetWindowBounds returns success
@@ -221,9 +341,11 @@ actor StateValidator {
             if err != .success {
                 // Window is dead (destroyed) -- remove from all spaces
                 await gridState.removeWindowFromAllSpaces(windowID)
+                pruned += 1
                 jlog("validate.win.prune", data: ["wid": windowID, "reason": "dead"])
             }
         }
+        return pruned
     }
 
     // pruneAXOrphanedWindows -- remove windows that exist in SkyLight but are
@@ -233,8 +355,8 @@ actor StateValidator {
     //
     // Uses a 2-cycle threshold to avoid false positives during transient states
     // (app launch, window animation, etc.).
-    private func pruneAXOrphanedWindows(wmState: WindowManagerState) async {
-        guard let gridState else { return }
+    private func pruneAXOrphanedWindows(wmState: WindowManagerState) async -> Int {
+        guard let gridState else { return 0 }
 
         let allTrackedIDs = await gridState.getAllWindowIDs()
         var stillOrphaned: Set<UInt32> = []
@@ -259,7 +381,7 @@ actor StateValidator {
         }
 
         for (pid, windowIDs) in pidToWindows {
-            let axWindowIDs = getAXWindowIDs(pid: pid)
+            let axWindowIDs = await getAXWindowIDs(pid: pid)
             // If AX query failed entirely (app busy, no permission), skip — don't prune
             guard let axWindowIDs else { continue }
 
@@ -278,6 +400,7 @@ actor StateValidator {
         axOrphanCounts = newCounts
 
         // Prune windows that exceeded the threshold
+        var pruned = 0
         for (windowID, count) in axOrphanCounts where count >= axOrphanThreshold {
             // An ax_orphan is not a death: SkyLight still reports bounds, the
             // owning process is alive, only AX has stopped exposing it. Keep
@@ -286,12 +409,14 @@ actor StateValidator {
             // adopt/prune loop.
             await gridState.removeWindowFromAllSpaces(windowID, forgetRejection: false)
             axOrphanCounts.removeValue(forKey: windowID)
+            pruned += 1
             jlog("validate.win.prune", data: [
                 "wid": windowID,
                 "reason": "ax_orphan",
                 "cycles": count,
             ])
         }
+        return pruned
     }
 
     // isOnVisibleSpace -- whether an AX absence can be trusted for this window.
@@ -316,16 +441,23 @@ actor StateValidator {
         return AXWindowOracle.axFailureMeansNoWindows(result)
     }
 
-    // Get all window IDs visible via AX for a given pid.
-    // Returns nil if the AX query fails (app unresponsive, no permission).
-    private func getAXWindowIDs(pid: pid_t) -> Set<UInt32>? {
-        return AXWindowOracle.windowIDs(pid: pid)
+    // Get all window IDs visible via AX for a given pid on a dedicated
+    // non-cooperative DispatchQueue so a beachballing app cannot stall Swift's
+    // cooperative thread pool. Returns nil if the AX query fails.
+    private func getAXWindowIDs(pid: pid_t) async -> Set<UInt32>? {
+        let provider = axWindowIDsProvider
+        return await withCheckedContinuation { continuation in
+            Self.axQueryQueue.async {
+                let result = provider(pid)
+                continuation.resume(returning: result)
+            }
+        }
     }
 
     // deduplicateWindows -- remove windows from all-but-one space when a window
     // appears in multiple GridState spaces. Keeps the "best" space per window.
-    private func deduplicateWindows(wmState: WindowManagerState) async {
-        guard let gridState else { return }
+    private func deduplicateWindows(wmState: WindowManagerState) async -> Int {
+        guard let gridState else { return 0 }
 
         // Collect all tracked windows and which spaces they appear in per GridState
         var windowSpaces: [UInt32: [String]] = [:]
@@ -340,6 +472,7 @@ actor StateValidator {
             }
         }
 
+        var deduped = 0
         // For each window in more than one space, keep it in the best space only
         for (wid, spaceIDsForWindow) in windowSpaces where spaceIDsForWindow.count > 1 {
             let keepSpaceID = pickBestSpace(
@@ -350,6 +483,7 @@ actor StateValidator {
 
             for spaceID in spaceIDsForWindow where spaceID != keepSpaceID {
                 await gridState.removeWindow(wid, fromSpace: spaceID)
+                deduped += 1
                 jlog("validate.win.dedup", data: [
                     "wid": wid,
                     "removedFrom": spaceID,
@@ -357,12 +491,13 @@ actor StateValidator {
                 ])
             }
         }
+        return deduped
     }
 
     // pruneDeadSpaces -- remove spaces from GridState that no longer exist in wmState.
     // wmState.spaces is the authoritative live set of space IDs.
-    private func pruneDeadSpaces(wmState: WindowManagerState) async {
-        guard let gridState else { return }
+    private func pruneDeadSpaces(wmState: WindowManagerState) async -> Int {
+        guard let gridState else { return 0 }
 
         let liveSpaceIDs = Set(wmState.spaces.keys)
         let trackedSpaceIDs = await gridState.getSpaceIDs()
@@ -373,12 +508,15 @@ actor StateValidator {
             connectedDisplays: Set(wmState.displays.map(\.uuid))
         )
 
+        var pruned = 0
         for spaceID in trackedSpaceIDs {
             if !liveSpaceIDs.contains(spaceID) && !parked.contains(spaceID) {
                 await gridState.removeSpace(spaceID)
+                pruned += 1
                 jlog("validate.space.prune", data: ["spaceID": spaceID])
             }
         }
+        return pruned
     }
 
     // MARK: - Tie-Breaking

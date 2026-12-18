@@ -219,7 +219,7 @@ final class EventAllowlistTests: XCTestCase {
         "tmux.cache.encode_err",
         "validate.end", "validate.init", "validate.orphan.reset",
         "validate.orphan.reset.all",
-        "validate.pause", "validate.resume", "validate.skip.paused",
+        "validate.pause", "validate.resume", "validate.skip.busy", "validate.skip.paused",
         "validate.space.prune",
         "validate.start", "validate.timer.start",
         "validate.win.dedup", "validate.win.prune",
