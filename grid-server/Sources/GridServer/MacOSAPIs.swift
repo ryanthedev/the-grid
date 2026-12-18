@@ -498,3 +498,13 @@ func createWindowIDArray(_ windowIDs: [UInt32]) -> CFArray {
     // Note: CFArray retains the CFNumbers, so we don't need to manage their lifetime
     return cfNumbers as CFArray
 }
+
+/// Create a CFArray of space IDs with explicit kCFNumberSInt64Type for SkyLight APIs
+/// such as SLSCopyWindowsWithOptionsAndTags.
+func createSpaceIDArray(_ spaceIDs: [UInt64]) -> CFArray {
+    let cfNumbers: [CFNumber] = spaceIDs.map { spaceID in
+        var mutableID = spaceID
+        return CFNumberCreate(nil, .sInt64Type, &mutableID)
+    }
+    return cfNumbers as CFArray
+}

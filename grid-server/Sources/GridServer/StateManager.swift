@@ -13,6 +13,65 @@ import AppKit
 @_silgen_name("_AXUIElementGetWindow")
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<UInt32>) -> AXError
 
+/// Thread-safe overlap and suspension gate for StateManager's periodic poll.
+///
+/// Checked synchronously on the GCD poll queue BEFORE calling CGWindowList or
+/// SkyLight so overlapping ticks never pile up behind the actor and locked or
+/// sleeping systems do zero poll work.
+final class PollGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inFlight = false
+    private var screenLocked = false
+    private var systemAsleep = false
+
+    /// Claim the single poll slot. Returns false if another poll is still
+    /// running, or if the screen is locked or the system is asleep.
+    func tryBegin() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !inFlight, !screenLocked, !systemAsleep else {
+            return false
+        }
+        inFlight = true
+        return true
+    }
+
+    func end() {
+        lock.lock()
+        inFlight = false
+        lock.unlock()
+    }
+
+    func setScreenLocked(_ locked: Bool) {
+        lock.lock()
+        screenLocked = locked
+        if !locked {
+            // Unlock implies the system is awake (safety net if systemWoke
+            // was missed or reordered).
+            systemAsleep = false
+        }
+        lock.unlock()
+    }
+
+    func setSystemAsleep(_ asleep: Bool) {
+        lock.lock()
+        systemAsleep = asleep
+        lock.unlock()
+    }
+
+    var isSuspended: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return screenLocked || systemAsleep
+    }
+
+    var isInFlight: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return inFlight
+    }
+}
+
 actor StateManager: StateEventHandler, StateProvider {
     // MARK: - Shared Instance
     // Thread-safe lazy initialization - actor ensures all access is serialized
@@ -37,6 +96,15 @@ actor StateManager: StateEventHandler, StateProvider {
 
     // Polling timer for periodic state refresh
     private var pollTimer: DispatchSourceTimer?
+    private let pollQueue = DispatchQueue(label: "com.thegrid.state.poll", qos: .utility)
+    private let axPollQueue = DispatchQueue(label: "com.thegrid.state.ax-poll", qos: .utility)
+    private let pollGate = PollGate()
+
+    // Monotonic poll tick counter and per-window exponential backoff for
+    // `role == nil` AX re-queries (matches SweepBackoffPolicy).
+    private var pollTick: UInt64 = 0
+    private var axNilRoleStreak: [UInt32: Int] = [:]
+    private var axNilRoleRetryAt: [UInt32: UInt64] = [:]
 
     // Border event handler
     private var borderEvents: BorderEvents?
@@ -205,6 +273,31 @@ actor StateManager: StateEventHandler, StateProvider {
 
     var _test_tombstoneCount: Int { removalTombstone.count }
 
+    func _test_resetPollState() {
+        removalTombstone = [:]
+        pollTick = 0
+        axNilRoleStreak = [:]
+        axNilRoleRetryAt = [:]
+    }
+
+    func _test_applyPollResults(
+        _ windowList: [[String: Any]],
+        batchedSpaces: [UInt32: [UInt64]]?,
+        now: CFAbsoluteTime? = nil,
+        axFetcher: (@Sendable ([pid_t: [UInt32]]) async -> [UInt32: AXWindowProperties])? = nil
+    ) async {
+        await applyPollResults(
+            windowList,
+            batchedSpaces: batchedSpaces,
+            nowOverride: now,
+            axFetcher: axFetcher
+        )
+    }
+
+    var _test_axNilRoleStreak: [UInt32: Int] { axNilRoleStreak }
+    var _test_axNilRoleRetryAt: [UInt32: UInt64] { axNilRoleRetryAt }
+    var _test_pollTick: UInt64 { pollTick }
+
     /// Graceful shutdown - cleanup all observers and timers
     /// MUST be called before server termination to prevent resource leaks
     func shutdown() async {
@@ -231,6 +324,8 @@ actor StateManager: StateEventHandler, StateProvider {
 
         // Clear accumulated state dictionaries
         cliFocusTimestamps.removeAll()
+        axNilRoleStreak.removeAll()
+        axNilRoleRetryAt.removeAll()
 
         jlog("state.shutdown.done", data: ["observers_stopped": pids.count])
     }
@@ -334,6 +429,7 @@ actor StateManager: StateEventHandler, StateProvider {
             await handleApplicationUnhidden(app)
 
         case .systemWoke:
+            pollGate.setSystemAsleep(false)
             // A rescan at the login screen caches every window as hidden (and
             // AX answers there are unreliable), and the poll never corrects
             // either, so nothing tiles until restart. Rescan on unlock instead.
@@ -347,15 +443,16 @@ actor StateManager: StateEventHandler, StateProvider {
 
         case .screenLocked:
             wakeDeferral.lock()
+            pollGate.setScreenLocked(true)
 
         case .screenUnlocked:
+            pollGate.setScreenLocked(false)
             if wakeDeferral.unlock() {
                 await handleSystemWoke()
             }
 
         case .systemWillSleep:
-            // Handled by GridReconciler (validator pause).
-            break
+            pollGate.setSystemAsleep(true)
 
         case .displayReconfigured(_):
             await handleDisplayConfigurationChanged()
@@ -414,6 +511,9 @@ actor StateManager: StateEventHandler, StateProvider {
 
     private func refreshCompleteState() async {
         jlog("state.refresh")
+
+        axNilRoleStreak.removeAll()
+        axNilRoleRetryAt.removeAll()
 
         // Refresh in order: displays -> spaces -> applications -> windows
         refreshDisplays()
@@ -639,7 +739,7 @@ actor StateManager: StateEventHandler, StateProvider {
     }
 
     /// Result of AX property collection for a window
-    struct AXWindowProperties {
+    struct AXWindowProperties: Sendable {
         var role: String?
         var subrole: String?
         var parent: UInt32?
@@ -691,7 +791,7 @@ actor StateManager: StateEventHandler, StateProvider {
             let result = _AXUIElementGetWindow(windowElement, &cgWindowID)
 
             if result == .success && cgWindowID == windowID {
-                return extractAXProperties(from: windowElement)
+                return StateManager.extractAXProperties(from: windowElement)
             }
         }
 
@@ -714,11 +814,85 @@ actor StateManager: StateEventHandler, StateProvider {
                 soleWindowID: soleWindowID,
                 queriedID: windowID
             ) {
-                return extractAXProperties(from: windows[0])
+                return StateManager.extractAXProperties(from: windows[0])
             }
         }
 
         return AXWindowProperties()
+    }
+
+    /// Batch-fetch AX properties for multiple windows grouped by PID.
+    ///
+    /// Performs ONE `kAXWindowsAttribute` query per PID (instead of one per
+    /// window) and resolves all requested window IDs for that PID against the
+    /// returned element list. Purely synchronous — callers must run this off
+    /// the StateManager actor (e.g. on `axPollQueue`).
+    static func fetchAXPropertiesBatched(byPID: [pid_t: [UInt32]]) -> [UInt32: AXWindowProperties] {
+        var results: [UInt32: AXWindowProperties] = [:]
+
+        for (pid, windowIDs) in byPID where !windowIDs.isEmpty {
+            let appElement = makeAppElement(pid: pid)
+            var windowsValue: CFTypeRef?
+            let windowsResult = AXUIElementCopyAttributeValue(
+                appElement,
+                kAXWindowsAttribute as CFString,
+                &windowsValue
+            )
+            guard windowsResult == .success,
+                  let windows = windowsValue as? [AXUIElement],
+                  !windows.isEmpty else {
+                continue
+            }
+
+            // Index AX elements by CGWindowID once for this PID.
+            var elementByWID: [UInt32: AXUIElement] = [:]
+            elementByWID.reserveCapacity(windows.count)
+            for windowElement in windows {
+                var cgWindowID: UInt32 = 0
+                if _AXUIElementGetWindow(windowElement, &cgWindowID) == .success, cgWindowID != 0 {
+                    elementByWID[cgWindowID] = windowElement
+                }
+            }
+
+            // Precompute sole-window fallback info once if windows.count == 1.
+            var soleResolved: AXError = .failure
+            var soleWindowID: UInt32 = 0
+            var cachedSoleProps: AXWindowProperties?
+            if windows.count == 1 {
+                soleResolved = _AXUIElementGetWindow(windows[0], &soleWindowID)
+            }
+
+            for wid in windowIDs {
+                if let element = elementByWID[wid] {
+                    results[wid] = extractAXProperties(from: element)
+                } else if windows.count == 1,
+                          shouldUseSoleWindowFallback(
+                              resolved: soleResolved,
+                              soleWindowID: soleWindowID,
+                              queriedID: wid
+                          ) {
+                    if cachedSoleProps == nil {
+                        cachedSoleProps = extractAXProperties(from: windows[0])
+                    }
+                    results[wid] = cachedSoleProps
+                }
+            }
+        }
+
+        return results
+    }
+
+    /// Run batched per-PID AX queries off the StateManager actor onto a
+    /// dedicated non-cooperative utility queue.
+    private nonisolated func batchQueryAXPropertiesOffActor(
+        byPID: [pid_t: [UInt32]]
+    ) async -> [UInt32: AXWindowProperties] {
+        await withCheckedContinuation { continuation in
+            axPollQueue.async {
+                let results = StateManager.fetchAXPropertiesBatched(byPID: byPID)
+                continuation.resume(returning: results)
+            }
+        }
     }
 
     /// Re-query a single window's AX properties and update its cached WindowState.
@@ -780,7 +954,7 @@ actor StateManager: StateEventHandler, StateProvider {
     }
 
     /// Extract AX properties from a window element
-    private func extractAXProperties(from windowElement: AXUIElement) -> AXWindowProperties {
+    static func extractAXProperties(from windowElement: AXUIElement) -> AXWindowProperties {
         var props = AXWindowProperties()
 
         // Get role
@@ -1229,6 +1403,92 @@ actor StateManager: StateEventHandler, StateProvider {
         return spaceNumbers.map { $0.uint64Value }
     }
 
+    /// Batched space lookup for a set of window IDs.
+    ///
+    /// `SLSCopySpacesForWindows` returns a flat union of space IDs across all
+    /// supplied windows rather than a per-window mapping. We call it ONCE for
+    /// all `windowIDs` to obtain the exact set of occupied spaces (typically
+    /// 1–6), then invert each occupied space via `windowsInSpace`
+    /// (`SLSCopyWindowsWithOptionsAndTags` with options `0x7`). That reduces
+    /// per-poll SkyLight IPCs from `N_windows` (~225) to `1 + N_spaces` (~5–7)
+    /// while preserving exact per-window results and the `nil` (failure) vs
+    /// `[]` (unknown to SkyLight) distinction.
+    ///
+    /// Extracted with injectable closures so unit tests can verify batching,
+    /// multi-space membership, empty results, and failure propagation without
+    /// hitting live SkyLight.
+    static func batchQuerySpaces(
+        windowIDs: [UInt32],
+        spacesForWindows: ([UInt32]) -> [UInt64]?,
+        windowsInSpace: (UInt64) -> [UInt32]?
+    ) -> [UInt32: [UInt64]]? {
+        guard !windowIDs.isEmpty else { return [:] }
+
+        guard let rawOccupiedSpaces = spacesForWindows(windowIDs) else {
+            return nil
+        }
+
+        var result: [UInt32: [UInt64]] = Dictionary(minimumCapacity: windowIDs.count)
+        let trackedSet = Set(windowIDs)
+        for wid in trackedSet {
+            result[wid] = []
+        }
+
+        if rawOccupiedSpaces.isEmpty {
+            return result
+        }
+
+        // Deduplicate occupied spaces while preserving order.
+        var seenSpaces = Set<UInt64>()
+        var occupiedSpaces: [UInt64] = []
+        occupiedSpaces.reserveCapacity(rawOccupiedSpaces.count)
+        for sid in rawOccupiedSpaces where seenSpaces.insert(sid).inserted {
+            occupiedSpaces.append(sid)
+        }
+
+        for sid in occupiedSpaces {
+            guard let spaceWindows = windowsInSpace(sid) else {
+                return nil
+            }
+            var seenInSpace = Set<UInt32>()
+            for wid in spaceWindows where trackedSet.contains(wid) && seenInSpace.insert(wid).inserted {
+                result[wid, default: []].append(sid)
+            }
+        }
+
+        return result
+    }
+
+    /// Live SkyLight batched space query (safe to call off-actor).
+    static func querySLSSpacesBatched(
+        connectionID: Int32,
+        windowIDs: [UInt32]
+    ) -> [UInt32: [UInt64]]? {
+        return batchQuerySpaces(
+            windowIDs: windowIDs,
+            spacesForWindows: { wids in
+                let windowArray = createWindowIDArray(wids)
+                guard let spacesArray = SLSCopySpacesForWindows(connectionID, 0x7, windowArray) else {
+                    return nil
+                }
+                let spaceNumbers: [NSNumber] = cfArrayToSwiftArray(spacesArray)
+                return spaceNumbers.map { $0.uint64Value }
+            },
+            windowsInSpace: { sid in
+                let spaceArray = createSpaceIDArray([sid])
+                var setTags: UInt64 = 0
+                var clearTags: UInt64 = 0
+                guard let windowsArray = SLSCopyWindowsWithOptionsAndTags(
+                    connectionID, 0, spaceArray, 0x7, &setTags, &clearTags
+                ) else {
+                    return nil
+                }
+                let windowNumbers: [NSNumber] = cfArrayToSwiftArray(windowsArray)
+                return windowNumbers.map { $0.uint32Value }
+            }
+        )
+    }
+
     /// Freshly sample whether a window is currently on screen.
     ///
     /// Used on the paths that have no CGWindowList snapshot in hand. The poll
@@ -1554,16 +1814,36 @@ var windows: [String: WindowState] = [:]
     func startPolling(interval: TimeInterval = 3.0) {
         stopPolling()
 
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let gate = self.pollGate
+        let cid = self.connectionID
+        let timer = DispatchSource.makeTimerSource(queue: pollQueue)
         timer.schedule(deadline: .now() + interval, repeating: interval)
         timer.setEventHandler { [weak self] in
-            // Perform heavy CGWindowList call outside actor to avoid blocking
-            let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
-            guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            // Skip overlapping ticks and skip polling while screen is locked or asleep.
+            guard gate.tryBegin() else {
                 return
             }
-            Task {
-                await self?.applyPollResults(windowList)
+
+            // Perform heavy CGWindowList + batched SkyLight space lookup outside
+            // the StateManager actor to avoid blocking actor isolation.
+            let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
+            guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+                gate.end()
+                return
+            }
+
+            let allWindowIDs = windowList.compactMap { $0[kCGWindowNumber as String] as? UInt32 }
+            let batchedSpaces = StateManager.querySLSSpacesBatched(
+                connectionID: cid,
+                windowIDs: allWindowIDs
+            )
+
+            Task { [weak self] in
+                defer { gate.end() }
+                guard let self else { return }
+                // Re-check lock/sleep in case screen locked while off-actor fetch ran.
+                guard !gate.isSuspended else { return }
+                await self.applyPollResults(windowList, batchedSpaces: batchedSpaces)
             }
         }
         timer.resume()
@@ -1577,10 +1857,17 @@ var windows: [String: WindowState] = [:]
         pollTimer = nil
     }
 
-    /// Apply pre-fetched CGWindowList results to state (called on actor)
-    private func applyPollResults(_ windowList: [[String: Any]]) {
+    /// Apply pre-fetched CGWindowList and batched SkyLight space results to state.
+    private func applyPollResults(
+        _ windowList: [[String: Any]],
+        batchedSpaces: [UInt32: [UInt64]]?,
+        nowOverride: CFAbsoluteTime? = nil,
+        axFetcher: (@Sendable ([pid_t: [UInt32]]) async -> [UInt32: AXWindowProperties])? = nil
+    ) async {
         let pollTimestamp = Date()
-        let pollNow = CFAbsoluteTimeGetCurrent()
+        let pollNow = nowOverride ?? CFAbsoluteTimeGetCurrent()
+        pollTick &+= 1
+        let currentTick = pollTick
 
         // FIX 2 / DW-D4: drop expired removal tombstones each poll so the map
         // stays bounded and stale entries can't false-positive a resurrection.
@@ -1593,7 +1880,9 @@ var windows: [String: WindowState] = [:]
         }
 
         var seenWindowIDs = Set<UInt32>()
-        var newWindowIDs: [(UInt32, pid_t)] = []
+        var axCandidatesByPID: [pid_t: [UInt32]] = [:]
+        var existingAXTargets = Set<UInt32>()
+        var newWindowCandidates: [(windowID: UInt32, pid: pid_t, windowInfo: [String: Any])] = []
 
         for windowInfo in windowList {
             guard let windowID = windowInfo[kCGWindowNumber as String] as? UInt32 else { continue }
@@ -1602,7 +1891,19 @@ var windows: [String: WindowState] = [:]
             if let existing = state.windows[String(windowID)] {
                 // Window exists - only update if our data is newer
                 if existing.lastUpdated < pollTimestamp {
-                    updateWindowFromPoll(windowID: windowID, windowInfo: windowInfo, timestamp: pollTimestamp)
+                    updateWindowFromPoll(
+                        windowID: windowID,
+                        windowInfo: windowInfo,
+                        timestamp: pollTimestamp,
+                        batchedSpaces: batchedSpaces
+                    )
+                    // Queue bounded, per-PID batched AX re-query when role is nil
+                    // and backoff allows.
+                    if existing.role == nil,
+                       currentTick >= (axNilRoleRetryAt[windowID] ?? 0) {
+                        axCandidatesByPID[existing.pid, default: []].append(windowID)
+                        existingAXTargets.insert(windowID)
+                    }
                 }
                 // else: skip - event data is fresher
             } else {
@@ -1610,35 +1911,24 @@ var windows: [String: WindowState] = [:]
                 let pid = windowInfo[kCGWindowOwnerPID as String] as? pid_t ?? 0
                 // FIX 2 / DW-D4 (#60): a window absent from state may be a
                 // genuine resurrection — a wid removed between the off-actor
-                // snapshot and this apply, which the stale snapshot then re-adds.
-                // Log warn.poll.readd ONLY for that case (wid still tombstoned
-                // within grace). The common case — a window the poll discovered
-                // that StateManager simply never tracked — is not a resurrection
-                // and must not be logged (it flooded ~126 lines/poll).
+                // snapshot and this apply, which the stale snapshot would
+                // otherwise re-add. Log warn.poll.readd and skip it so the
+                // tombstoned window is not resurrected.
                 if GraceWindowPolicy.isResurrection(
                     removedAt: removalTombstone[windowID],
                     now: pollNow,
                     graceSeconds: resurrectionGraceSeconds
                 ) {
                     jlog("warn.poll.readd", data: ["wid": Int(windowID), "pid": Int(pid)])
+                    continue
                 }
-                addWindowFromPoll(windowID: windowID, windowInfo: windowInfo, timestamp: pollTimestamp)
-                // Track for windowCreated event routing (only if actually added)
-                if state.windows[String(windowID)] != nil {
-                    newWindowIDs.append((windowID, pid))
+                // Filter untracked/blacklisted PIDs before scheduling AX work.
+                if pid != 0 && !shouldTrackWindow(pid: pid) {
+                    continue
                 }
-            }
-        }
-
-        // Route creation events for newly discovered windows so GridReconciler
-        // can handle pending launch targets (AX observer may miss early windows)
-        if !newWindowIDs.isEmpty {
-            Task {
-                for (windowID, pid) in newWindowIDs {
-                    await EventRouter.shared.route(
-                        .windowCreated(windowID: windowID, pid: pid),
-                        from: .poll
-                    )
+                newWindowCandidates.append((windowID: windowID, pid: pid, windowInfo: windowInfo))
+                if pid != 0 {
+                    axCandidatesByPID[pid, default: []].append(windowID)
                 }
             }
         }
@@ -1657,6 +1947,8 @@ var windows: [String: WindowState] = [:]
                 // snapshot re-adding it within grace is recognized as a #60
                 // resurrection.
                 removalTombstone[windowID] = pollNow
+                axNilRoleStreak.removeValue(forKey: windowID)
+                axNilRoleRetryAt.removeValue(forKey: windowID)
                 if let pid = pid {
                     state.applications[String(pid)]?.windows.removeAll { $0 == windowID }
                 }
@@ -1679,11 +1971,97 @@ var windows: [String: WindowState] = [:]
             }
         }
 
+        // Run batched per-PID AX queries off the StateManager actor onto axPollQueue
+        // only when there are eligible `role == nil` windows or new windows.
+        var axResults: [UInt32: AXWindowProperties] = [:]
+        if !axCandidatesByPID.isEmpty {
+            if let axFetcher {
+                axResults = await axFetcher(axCandidatesByPID)
+            } else {
+                axResults = await batchQueryAXPropertiesOffActor(byPID: axCandidatesByPID)
+            }
+        }
+
+        // Apply AX backfill results for existing `role == nil` windows and update
+        // exponential backoff (matching SweepBackoffPolicy) for windows still nil.
+        for windowID in existingAXTargets {
+            let key = String(windowID)
+            guard var window = state.windows[key] else {
+                axNilRoleStreak.removeValue(forKey: windowID)
+                axNilRoleRetryAt.removeValue(forKey: windowID)
+                continue
+            }
+            if let axProps = axResults[windowID], let role = axProps.role {
+                window.role = role
+                window.subrole = axProps.subrole
+                window.parent = axProps.parent
+                window.hasCloseButton = axProps.hasCloseButton
+                window.hasFullscreenButton = axProps.hasFullscreenButton
+                window.hasMinimizeButton = axProps.hasMinimizeButton
+                window.hasZoomButton = axProps.hasZoomButton
+                window.isModal = axProps.isModal
+                state.windows[key] = window
+                axNilRoleStreak.removeValue(forKey: windowID)
+                axNilRoleRetryAt.removeValue(forKey: windowID)
+            } else {
+                let streak = (axNilRoleStreak[windowID] ?? 0) + 1
+                axNilRoleStreak[windowID] = streak
+                axNilRoleRetryAt[windowID] = currentTick &+ SweepBackoffPolicy.delayTicks(streak: streak)
+            }
+        }
+
+        // Add newly discovered windows (re-checking state and tombstone in case
+        // an event interleaved while AX ran off-actor).
+        var newWindowIDs: [(UInt32, pid_t)] = []
+        let postAwaitNow = nowOverride ?? CFAbsoluteTimeGetCurrent()
+        for candidate in newWindowCandidates {
+            let wid = candidate.windowID
+            let key = String(wid)
+            guard state.windows[key] == nil else { continue }
+            if GraceWindowPolicy.isResurrection(
+                removedAt: removalTombstone[wid],
+                now: postAwaitNow,
+                graceSeconds: resurrectionGraceSeconds
+            ) {
+                jlog("warn.poll.readd", data: ["wid": Int(wid), "pid": Int(candidate.pid)])
+                continue
+            }
+            addWindowFromPoll(
+                windowID: wid,
+                windowInfo: candidate.windowInfo,
+                timestamp: pollTimestamp,
+                axProps: axResults[wid] ?? AXWindowProperties(),
+                batchedSpaces: batchedSpaces
+            )
+            if state.windows[key] != nil {
+                newWindowIDs.append((wid, candidate.pid))
+            }
+        }
+
+        // Route creation events for newly discovered windows so GridReconciler
+        // can handle pending launch targets (AX observer may miss early windows)
+        if !newWindowIDs.isEmpty {
+            Task {
+                for (windowID, pid) in newWindowIDs {
+                    await EventRouter.shared.route(
+                        .windowCreated(windowID: windowID, pid: pid),
+                        from: .poll
+                    )
+                }
+            }
+        }
+
         state.metadata.update()
     }
 
-    /// Update existing window from poll data
-    private func updateWindowFromPoll(windowID: UInt32, windowInfo: [String: Any], timestamp: Date) {
+    /// Update existing window from poll data (pure in-memory update; AX backfill
+    /// and SkyLight space lookup are batched off-actor per poll tick).
+    private func updateWindowFromPoll(
+        windowID: UInt32,
+        windowInfo: [String: Any],
+        timestamp: Date,
+        batchedSpaces: [UInt32: [UInt64]]?
+    ) {
         guard var window = state.windows[String(windowID)] else { return }
 
         // Update frame
@@ -1699,41 +2077,8 @@ var windows: [String: WindowState] = [:]
             window.title = name
         }
 
-        // #61s CONFIRMED and instrumentation dropped (DW-4.9). The trace here
-        // fired 3.7M times over 8 days — 96% of all log lines — and confirmed
-        // the hypothesis: a window with a real role but a transient "AXUnknown"
-        // subrole (cached at creation during app startup) is never re-queried,
-        // because the role!=nil guard below skips it, so isTileable rejects the
-        // stale subrole forever. 245 windows with real dimensions were bailed as
-        // not_tileable on that basis.
-        //
-        // The requery is NOT added here. getAXProperties costs ~11 blocking IPC
-        // messages per window and this runs synchronously on the StateManager
-        // actor every poll, so a per-window requery is an actor-stall vector.
-        // It also would not be purely additive: isTileable accepts a nil/empty
-        // subrole, so resolving one to AXDialog/AXSheet drops a window that
-        // tiles correctly today. A fix needs per-pid batching (as
-        // StateValidator.pruneAXOrphanedWindows already does), a subrole-only
-        // write, and AXError surfaced so transient failures don't burn a retry
-        // budget. Tracked separately.
-
-        // Re-query AX properties when role is nil (phantom windows that
-        // started with no AX data may now have real properties).
-        if window.role == nil {
-            let axProps = getAXProperties(pid: window.pid, windowID: windowID)
-            if let role = axProps.role {
-                window.role = role
-                window.subrole = axProps.subrole
-                window.parent = axProps.parent
-                window.hasCloseButton = axProps.hasCloseButton
-                window.hasFullscreenButton = axProps.hasFullscreenButton
-                window.hasMinimizeButton = axProps.hasMinimizeButton
-                window.hasZoomButton = axProps.hasZoomButton
-                window.isModal = axProps.isModal
-            }
-        }
-
-        // Recompute displayUUID and derive space from display.
+        // Recompute displayUUID and derive space from display using the
+        // per-tick batched SkyLight space lookup.
         //
         // This is the universal correction path: it runs for every tracked
         // window on every poll tick with a *fresh* SkyLight query, so anything
@@ -1747,7 +2092,7 @@ var windows: [String: WindowState] = [:]
         // snapshot — the one field the poll must sample fresh, since
         // window.isHidden latches at discovery and is never updated here.
         window.displayUUID = computeDisplayUUID(for: window)
-        if let spaces = querySLSSpaces(for: windowID) {
+        if let spaces = batchedSpaces?[windowID] {
             deriveSpaceFromDisplay(
                 for: &window,
                 originalSpaces: spaces,
@@ -1759,8 +2104,15 @@ var windows: [String: WindowState] = [:]
         state.windows[String(windowID)] = window
     }
 
-    /// Add new window discovered by poll
-    private func addWindowFromPoll(windowID: UInt32, windowInfo: [String: Any], timestamp: Date) {
+    /// Add new window discovered by poll (uses pre-fetched off-actor AX and
+    /// batched SkyLight spaces).
+    private func addWindowFromPoll(
+        windowID: UInt32,
+        windowInfo: [String: Any],
+        timestamp: Date,
+        axProps: AXWindowProperties,
+        batchedSpaces: [UInt32: [UInt64]]?
+    ) {
         var window = WindowState(id: windowID)
 
         if let pid = windowInfo[kCGWindowOwnerPID as String] as? pid_t {
@@ -1794,15 +2146,11 @@ var windows: [String: WindowState] = [:]
         }
 
         // Extract isHidden from kCGWindowIsOnscreen
-        if let isOnScreen = windowInfo["kCGWindowIsOnscreen"] as? Int {
-            window.isHidden = (isOnScreen != 1)
-        } else {
-            window.isHidden = true
-        }
+        let isOnScreen = (windowInfo["kCGWindowIsOnscreen"] as? Int) == 1
+        window.isHidden = !isOnScreen
         window.lastUpdated = timestamp
 
-        // Get AX properties
-        let axProps = getAXProperties(pid: window.pid, windowID: windowID)
+        // Apply pre-fetched AX properties
         window.role = axProps.role
         window.subrole = axProps.subrole
         window.parent = axProps.parent
@@ -1818,19 +2166,12 @@ var windows: [String: WindowState] = [:]
         }
 
         // Compute displayUUID geometrically and derive space from display.
-        //
-        // A freshly constructed WindowState has `spaces == []`, so this path
-        // used to hand the policy nothing and always land the window on its
-        // display's *current* space — which put every window created on an
-        // inactive space into the active space's grid. Ask SkyLight instead.
-        // If the window is too new for SkyLight to know it yet the result is
-        // empty and we fall back to geometry, and the poll corrects it.
         window.displayUUID = computeDisplayUUID(for: window)
-        if let spaces = querySLSSpaces(for: windowID) {
+        if let spaces = batchedSpaces?[windowID] {
             deriveSpaceFromDisplay(
                 for: &window,
                 originalSpaces: spaces,
-                isOnScreen: queryWindowOnScreen(windowID)
+                isOnScreen: isOnScreen
             )
         }
 
@@ -1971,6 +2312,8 @@ var windows: [String: WindowState] = [:]
         // predated this removal, re-adding the wid within grace, is recognized
         // as a #60 resurrection (and only then logs warn.poll.readd).
         removalTombstone[windowID] = CFAbsoluteTimeGetCurrent()
+        axNilRoleStreak.removeValue(forKey: windowID)
+        axNilRoleRetryAt.removeValue(forKey: windowID)
 
         // Remove from app's window list
         if let pid = pid {
