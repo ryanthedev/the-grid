@@ -560,6 +560,37 @@ return true
 
     // MARK: - Window Focus
 
+    /// Returns true if the ProcessSerialNumber is non-zero (not kNoProcess).
+    static func isValidPSN(_ psn: ProcessSerialNumber) -> Bool {
+        psn.highLongOfPSN != 0 || psn.lowLongOfPSN != 0
+    }
+
+    /// Resolve and validate a ProcessSerialNumber for `pid`.
+    /// Rejects non-positive PIDs, non-noErr lookup statuses, and zero PSNs so
+    /// an invalid PSN is never passed to `_SLPSSetFrontProcessWithOptions`.
+    static func resolveValidPSN(
+        pid: pid_t,
+        resolver: (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus = GetProcessForPID
+    ) -> ProcessSerialNumber? {
+        guard pid > 0 else { return nil }
+        var psn = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: 0)
+        guard resolver(pid, &psn) == OSStatus(noErr) else { return nil }
+        guard isValidPSN(psn) else { return nil }
+        return psn
+    }
+
+    /// Verify that `windowID` currently exists in WindowServer and belongs to `expectedPID`.
+    /// Prevents passing a closed or recycled window ID to `_SLPSSetFrontProcessWithOptions`.
+    static func isLiveWindow(windowID: UInt32, expectedPID: pid_t) -> Bool {
+        guard windowID != 0, expectedPID > 0 else { return false }
+        guard let infoList = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+              let info = infoList.first,
+              let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else {
+            return false
+        }
+        return ownerPID == expectedPID
+    }
+
     /// Synthesize key window events using yabai's byte pattern
     /// This sends two events to make the window the key window
     private func makeKeyWindow(psn: UnsafePointer<ProcessSerialNumber>, windowID: UInt32) {
@@ -593,9 +624,18 @@ return true
     /// Focus window with yabai-style raise (handles same-app windows properly)
     /// Uses: _SLPSSetFrontProcessWithOptions + event synthesis + AXRaise
     private func focusWindowWithRaise(pid: pid_t, windowID: UInt32) -> Bool {
-        // 1. Get PSN from PID
-        var psn = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: 0)
-        guard GetProcessForPID(pid, &psn) == 0 else {
+        // 0. Reject invalid PID / null window ID and stale windows before any SLPS call.
+        guard pid > 0, windowID != 0 else {
+            JSONLogger.shared.log("warn.focus", data: ["reason": "invalid_target", "pid": pid, "wid": windowID])
+            return false
+        }
+        guard Self.isLiveWindow(windowID: windowID, expectedPID: pid) else {
+            JSONLogger.shared.log("warn.focus", data: ["reason": "stale_window", "pid": pid, "wid": windowID])
+            return false
+        }
+
+        // 1. Get and validate PSN from PID (must be pid > 0, noErr, non-zero PSN)
+        guard let psn = Self.resolveValidPSN(pid: pid) else {
             JSONLogger.shared.log("warn.focus", data: ["reason": "psn_fail", "pid": pid])
             return focusWindowFallback(pid: pid, windowID: windowID)
         }
@@ -651,6 +691,9 @@ return true
 
     /// Fallback focus method (NSRunningApplication + AX)
     private func focusWindowFallback(pid: pid_t, windowID: UInt32) -> Bool {
+        guard pid > 0, windowID != 0 else {
+            return false
+        }
         if let app = NSRunningApplication(processIdentifier: pid) {
             app.activate(options: [.activateIgnoringOtherApps])
         }

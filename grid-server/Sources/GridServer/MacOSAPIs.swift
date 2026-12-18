@@ -295,14 +295,23 @@ func GetProcessForPID(_ pid: pid_t, _ psn: UnsafeMutablePointer<ProcessSerialNum
     _GetProcessForPID?(pid, psn) ?? -1
 }
 
-/// Set front process with window context (yabai-style)
+/// Set front process with window context (yabai-style).
+/// Defense-in-depth: never invoke `_SLPSSetFrontProcessWithOptions` with a
+/// zero window ID or zero PSN.
 func SLPSSetFrontProcessWithOptions(_ psn: UnsafePointer<ProcessSerialNumber>, _ wid: UInt32, _ mode: UInt32) -> CGError {
-    _SLPSSetFrontProcessWithOptions?(psn, wid, mode) ?? .failure
+    guard wid != 0, (psn.pointee.highLongOfPSN != 0 || psn.pointee.lowLongOfPSN != 0) else {
+        return .illegalArgument
+    }
+    return _SLPSSetFrontProcessWithOptions?(psn, wid, mode) ?? .failure
 }
 
-/// Post event record to process for focus events (yabai-style)
+/// Post event record to process for focus events (yabai-style).
+/// Defense-in-depth: never invoke `_SLPSPostEventRecordTo` with a zero PSN.
 func SLPSPostEventRecordTo(_ psn: UnsafePointer<ProcessSerialNumber>, _ bytes: UnsafeMutablePointer<UInt8>) -> CGError {
-    _SLPSPostEventRecordTo?(psn, bytes) ?? .failure
+    guard psn.pointee.highLongOfPSN != 0 || psn.pointee.lowLongOfPSN != 0 else {
+        return .illegalArgument
+    }
+    return _SLPSPostEventRecordTo?(psn, bytes) ?? .failure
 }
 
 // MARK: - Window Creation API Wrappers

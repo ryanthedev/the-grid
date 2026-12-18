@@ -26,6 +26,14 @@ struct ActionExecutor {
     ) {
         switch action {
         case .focusWindow(let pid, let windowID):
+            guard pid > 0, windowID != 0 else {
+                jlog("pick.focus", data: [
+                    "pid": "\(pid)",
+                    "wid": "\(windowID)",
+                    "ok": "false"
+                ])
+                return
+            }
             let connectionID = SLSMainConnectionID()
             let manipulator = WindowManipulator(connectionID: connectionID)
             let success = manipulator.focusWindow(pid: pid, windowID: windowID)

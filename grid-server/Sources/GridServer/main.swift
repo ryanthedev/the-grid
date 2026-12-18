@@ -43,6 +43,37 @@ struct GridServerCommand: ParsableCommand {
         // Silence legacy Logger output (components will be migrated to JSONLogger)
         LoggingSystem.bootstrap { _ in SilentLogHandler() }
 
+        // Acquire single-instance flock BEFORE touching the live Unix socket,
+        // picker, cli.lock, crash reporter, BFD, or borders.
+        let instanceLock: InstanceLock
+        switch InstanceLock.acquire(forSocketPath: socketPath) {
+        case .acquired(let lock):
+            instanceLock = lock
+            InstanceLock.current = lock
+        case .alreadyRunning(let holderPID, let lockFilePath):
+            var logData: [String: Any] = [
+                "socket": socketPath,
+                "lock": lockFilePath,
+            ]
+            if let holderPID {
+                logData["pid"] = holderPID
+            }
+            jlog("srv.already_running", data: logData)
+            JSONLogWriter.shared.flushSync()
+            let pidDesc = holderPID.map(String.init) ?? "unknown"
+            fputs("grid-server: already running (pid \(pidDesc)) for socket \(socketPath)\n", stderr)
+            return
+        case .failed(let err, let lockFilePath):
+            let errMsg = String(cString: strerror(err))
+            jlog("err.srv.start", data: [
+                "err": "lockfile failed (\(err)): \(errMsg)",
+                "lock": lockFilePath,
+            ])
+            JSONLogWriter.shared.flushSync()
+            fputs("grid-server: failed to acquire instance lock \(lockFilePath): \(errMsg)\n", stderr)
+            throw ExitCode.failure
+        }
+
         // Print log path on startup
         print("logging to \(JSONLogger.shared.getLogPath())")
 
@@ -325,7 +356,9 @@ struct GridServerCommand: ParsableCommand {
             // Run the NSApplication event loop.
             // Required when launched via `open -a` so macOS treats us as a
             // responsive GUI app and delivers keyboard/mouse events properly.
-            NSApp.run()
+            withExtendedLifetime(instanceLock) {
+                NSApp.run()
+            }
 
         } catch {
             jlog("err.srv.start", data: ["err": "\(error)"])

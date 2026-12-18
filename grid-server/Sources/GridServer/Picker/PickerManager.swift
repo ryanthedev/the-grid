@@ -81,22 +81,30 @@ class PickerManager {
     /// Must be called on main thread, before show().
     func savePreviousWindow(windowID: UInt32, pid: pid_t) {
         dispatchPrecondition(condition: .onQueue(.main))
+        guard windowID != 0, pid > 0 else {
+            previousWindowID = nil
+            previousWindowPID = nil
+            return
+        }
         previousWindowID = windowID
         previousWindowPID = pid
     }
 
     /// Restore focus to the window that was active before the picker was shown.
     private func restorePreviousWindow() {
-        guard let wid = previousWindowID, let pid = previousWindowPID, let wm = windowManipulator else {
-            return
-        }
-        _ = wm.focusWindow(pid: pid, windowID: wid)
-        // Record the restore as well, for the same reason as updateGridStateFocus.
-        if let sm = stateManager {
-            Task { await sm.setFocusedWindow(wid) }
-        }
+        let wid = previousWindowID
+        let pid = previousWindowPID
         previousWindowID = nil
         previousWindowPID = nil
+        guard let wid, let pid, wid != 0, pid > 0, let wm = windowManipulator else {
+            return
+        }
+        if wm.focusWindow(pid: pid, windowID: wid) {
+            // Record the restore as well, for the same reason as updateGridStateFocus.
+            if let sm = stateManager {
+                Task { await sm.setFocusedWindow(wid) }
+            }
+        }
     }
 
     // MARK: - Show / Hide
@@ -133,13 +141,14 @@ class PickerManager {
         }
 
         // Reset window state for fresh show
-        window!.resetForNewShow()
-        window!.setLoading(true)
+        guard let window = self.window else { return }
+        window.resetForNewShow()
+        window.setLoading(true)
 
         // Activate and show
-        NSApp.activate(ignoringOtherApps: true)
-        window!.makeKeyAndOrderFront(nil)
-        window!.focusInput()
+        NSApp?.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.focusInput()
         jlog("pick.show")
 
         // Start async discovery
@@ -402,7 +411,7 @@ class PickerManager {
     // MARK: - Window Notifications
 
     @objc private func windowDidResignKey(_ notification: Notification) {
-        guard !isHandlingResult else { return }
+        guard isVisible, !isHandlingResult else { return }
         handleResult(.cancelled)
     }
 }

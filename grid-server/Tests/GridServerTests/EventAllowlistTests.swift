@@ -205,7 +205,7 @@ final class EventAllowlistTests: XCTestCase {
         "sock.connect", "sock.disconnect", "sock.err", "sock.peer", "sock.start", "sock.stop",
         "spc.changed", "spc.create", "spc.created",
         "spc.destroy", "spc.destroyed", "spc.focus", "spc.move", "spc.pull", "spc.refresh", "spc.switch",
-        "srv.cfg.loaded", "srv.cleanup",
+        "srv.already_running", "srv.cfg.loaded", "srv.cleanup",
         "srv.layout.restore", "srv.ready", "srv.shutdown.done",
         "srv.sig.int", "srv.sig.term", "srv.start",
         "ssh.parse_err",
