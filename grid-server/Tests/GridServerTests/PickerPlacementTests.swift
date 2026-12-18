@@ -36,11 +36,11 @@ final class PickerPlacementTests: XCTestCase {
     private func makeReconciler(
         gridState: GridState,
         stateManager: StateManager
-    ) -> GridReconciler {
+    ) async -> GridReconciler {
         let gridConfig = GridConfig()
         let borderManager = SimpleBorderManager(connectionID: 0)
         let reconciler = GridReconciler()
-        reconciler.setup(
+        await reconciler.setup(
             gridState: gridState,
             gridConfig: gridConfig,
             stateProvider: stateManager,
@@ -66,7 +66,7 @@ final class PickerPlacementTests: XCTestCase {
         // Empty wmState — no windows seeded, simulates pre-launch phantom burst.
         await sm._test_setState(WindowManagerState())
 
-        let reconciler = makeReconciler(gridState: gridState, stateManager: sm)
+        let reconciler = await makeReconciler(gridState: gridState, stateManager: sm)
 
         let target = PendingLaunchTarget(
             spaceID: "1",
@@ -96,7 +96,7 @@ final class PickerPlacementTests: XCTestCase {
         let sm = StateManager.shared
         await sm._test_setState(WindowManagerState())
 
-        let reconciler = makeReconciler(gridState: gridState, stateManager: sm)
+        let reconciler = await makeReconciler(gridState: gridState, stateManager: sm)
 
         let target = PendingLaunchTarget(
             spaceID: "1",
@@ -137,7 +137,7 @@ final class PickerPlacementTests: XCTestCase {
         // Seed assignments so the cell exists in gridState
         await gridState.assignWindow(9999, toCellID: "left", inSpace: "1")
 
-        let reconciler = makeReconciler(gridState: gridState, stateManager: sm)
+        let reconciler = await makeReconciler(gridState: gridState, stateManager: sm)
 
         let target = PendingLaunchTarget(
             spaceID: "1",
@@ -186,7 +186,7 @@ final class PickerPlacementTests: XCTestCase {
         await gridState.setCurrentLayout(spaceID: "1", layoutID: "test", layoutIndex: 0)
         await gridState.assignWindow(9999, toCellID: "right", inSpace: "1")
 
-        let reconciler = makeReconciler(gridState: gridState, stateManager: sm)
+        let reconciler = await makeReconciler(gridState: gridState, stateManager: sm)
 
         let target = PendingLaunchTarget(
             spaceID: "1",

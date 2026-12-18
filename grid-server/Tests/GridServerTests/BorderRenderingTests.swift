@@ -140,7 +140,7 @@ final class BorderRenderingTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(
+        await reconciler._test_setup(
             stateProvider: mockState,
             gridState: gridState,
             gridConfig: gridConfig,
@@ -183,7 +183,7 @@ final class BorderRenderingTests: XCTestCase {
         let mockState = MockStateProvider(state: wmState)
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(
+        await reconciler._test_setup(
             stateProvider: mockState,
             gridState: gridState,
             borderRenderer: mockBorder
@@ -211,7 +211,7 @@ final class BorderRenderingTests: XCTestCase {
         await gridState._test_assignWindow(spaceID: "100", cellID: "left", windowID: 500)
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(
+        await reconciler._test_setup(
             stateProvider: mockState,
             gridState: gridState,
             borderRenderer: mockBorder

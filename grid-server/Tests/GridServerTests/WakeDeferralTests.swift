@@ -33,7 +33,7 @@ final class WakeDeferralTests: XCTestCase {
         // The reconciler holds gridState weakly; keep it alive for the test.
         let gridState = GridState()
         let reconciler = GridReconciler()
-        reconciler.setup(
+        await reconciler.setup(
             gridState: gridState,
             gridConfig: GridConfig(),
             stateProvider: StateManager.shared,

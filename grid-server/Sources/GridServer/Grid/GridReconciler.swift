@@ -10,7 +10,7 @@ import Foundation
 import CoreGraphics
 import AppKit
 
-struct PendingLaunchTarget {
+struct PendingLaunchTarget: Sendable {
     let spaceID: String
     let cellID: String
     let createdAt: CFAbsoluteTime
@@ -21,7 +21,209 @@ struct PendingLaunchTarget {
     var pid: pid_t?
 }
 
-class GridReconciler: StateEventHandler {
+actor GridReconciler: StateEventHandler {
+
+    // Lock-guarded state shared between synchronous (nonisolated) entry points
+    // (acquireFence, releaseFence, beginAction, endAction, noteCrossSpaceMove,
+    // setPendingLaunchTarget, etc.) and actor-isolated handlers/sweeps.
+    // The lock is never held across an await.
+    private final class SyncState: @unchecked Sendable {
+        private let lock = NSLock()
+
+        // Ref-counted suppression for bulk operations (layout apply, picker, terminal, focus).
+        // Mirrored to FocusOwnership on every change so StateManager -- the other
+        // consumer of a focus event, and the one that writes state.metadata -- can
+        // decline an external focus assertion while an action owns focus. Kept as a
+        // didSet rather than mirrored at each mutation site so the two cannot drift.
+        private var suppressionDepth: Int = 0 {
+            didSet { FocusOwnership.shared.set(depth: suppressionDepth) }
+        }
+        private var generationCounter = GenerationCounter()
+        private var actionTokens = ActionTokenRegistry()
+        private var fence = RefcountedFence(timeout: 5.0)
+        private var crossMoveGrace: [UInt32: CFAbsoluteTime] = [:]
+        private var pendingLaunchTarget: PendingLaunchTarget?
+        private var sweepStartedAt: CFAbsoluteTime?
+        private var wakeValidationTask: Task<Void, Never>?
+
+        // Weak references wired synchronously during startup (GridCommandRouter.init)
+        private weak var gridApply: GridApply?
+        private weak var gridFocus: GridFocus?
+        private weak var windowController: (any WindowController)?
+
+        var suppressionDepthValue: Int {
+            lock.withLock { suppressionDepth }
+        }
+
+        var isSuppressed: Bool {
+            lock.withLock { suppressionDepth > 0 }
+        }
+
+        var generation: UInt64 {
+            lock.withLock { generationCounter.current }
+        }
+
+        func enterAction() {
+            lock.withLock {
+                suppressionDepth += 1
+                generationCounter.bump()
+            }
+        }
+
+        func exitAction() -> Bool {
+            lock.withLock {
+                suppressionDepth = max(0, suppressionDepth - 1)
+                return suppressionDepth == 0
+            }
+        }
+
+        func beginAction(label: String) -> (token: ActionToken, depth: Int) {
+            lock.withLock {
+                suppressionDepth += 1
+                generationCounter.bump()
+                let consumable = actionTokens.begin(label: label)
+                let token = ActionToken(id: consumable.id, label: label, startTime: consumable.startTime)
+                return (token, suppressionDepth)
+            }
+        }
+
+        func endAction(_ token: ActionToken) -> (consumed: Bool, underflow: Bool, depth: Int) {
+            lock.withLock {
+                guard actionTokens.consume(id: token.id) else {
+                    return (false, false, suppressionDepth)
+                }
+                let underflow = suppressionDepth <= 0
+                suppressionDepth = max(0, suppressionDepth - 1)
+                return (true, underflow, suppressionDepth)
+            }
+        }
+
+        func acquireFence(_ windowID: UInt32, now: CFAbsoluteTime) -> Int {
+            lock.withLock { fence.acquire(windowID, now: now) }
+        }
+
+        func releaseFence(_ windowID: UInt32) -> Int {
+            lock.withLock { fence.release(windowID) }
+        }
+
+        func isFenced(_ windowID: UInt32) -> Bool {
+            lock.withLock { fence.isFenced(windowID) }
+        }
+
+        func activeFencedWindows() -> Set<UInt32> {
+            lock.withLock { fence.activeWindows() }
+        }
+
+        func noteCrossSpaceMove(_ windowID: UInt32, at time: CFAbsoluteTime) {
+            lock.withLock { crossMoveGrace[windowID] = time }
+        }
+
+        func crossMoveMovedAt(_ windowID: UInt32) -> CFAbsoluteTime? {
+            lock.withLock { crossMoveGrace[windowID] }
+        }
+
+        func clearCrossMoveGrace(_ windowID: UInt32) {
+            lock.withLock { crossMoveGrace[windowID] = nil }
+        }
+
+        func setPendingLaunchTarget(_ target: PendingLaunchTarget?) {
+            lock.withLock { pendingLaunchTarget = target }
+        }
+
+        func getPendingLaunchTarget() -> PendingLaunchTarget? {
+            lock.withLock { pendingLaunchTarget }
+        }
+
+        func hasPendingLaunchTarget() -> Bool {
+            lock.withLock { pendingLaunchTarget != nil }
+        }
+
+        func clearPendingLaunchTarget() -> Bool {
+            lock.withLock {
+                guard pendingLaunchTarget != nil else { return false }
+                pendingLaunchTarget = nil
+                return true
+            }
+        }
+
+        func updatePendingLaunchTargetPID(_ pid: pid_t) -> Bool {
+            lock.withLock {
+                guard pendingLaunchTarget != nil else { return false }
+                pendingLaunchTarget?.pid = pid
+                return true
+            }
+        }
+
+        func takePendingLaunchTarget() -> PendingLaunchTarget? {
+            lock.withLock {
+                guard let target = pendingLaunchTarget else { return nil }
+                pendingLaunchTarget = nil
+                return target
+            }
+        }
+
+        func restorePendingLaunchTarget(_ target: PendingLaunchTarget) {
+            lock.withLock {
+                guard pendingLaunchTarget == nil else { return }
+                pendingLaunchTarget = target
+            }
+        }
+
+        func tryClaimSweep(now: CFAbsoluteTime, staleAfter: CFAbsoluteTime) -> Bool {
+            lock.withLock {
+                if let started = sweepStartedAt, now - started <= staleAfter {
+                    return false
+                }
+                sweepStartedAt = now
+                return true
+            }
+        }
+
+        func releaseSweep(startedAt: CFAbsoluteTime) {
+            lock.withLock {
+                if sweepStartedAt == startedAt { sweepStartedAt = nil }
+            }
+        }
+
+        func getWakeValidationTask() -> Task<Void, Never>? {
+            lock.withLock { wakeValidationTask }
+        }
+
+        func setWakeValidationTask(_ task: Task<Void, Never>?) {
+            lock.withLock { wakeValidationTask = task }
+        }
+
+        func setApply(_ apply: GridApply?) {
+            lock.withLock { gridApply = apply }
+        }
+
+        func getApply() -> GridApply? {
+            lock.withLock { gridApply }
+        }
+
+        func setFocus(_ focus: GridFocus?) {
+            lock.withLock { gridFocus = focus }
+        }
+
+        func getFocus() -> GridFocus? {
+            lock.withLock { gridFocus }
+        }
+
+        func setWindowController(_ controller: (any WindowController)?) {
+            lock.withLock { windowController = controller }
+        }
+
+        func getWindowController() -> (any WindowController)? {
+            lock.withLock { windowController }
+        }
+    }
+
+    private let syncState = SyncState()
+
+    // Dedicated utility queue for blocking AX IPC (AXWindowOracle.windowIDs).
+    // Keeps synchronous AXUIElementCopyAttributeValue calls off the Swift
+    // cooperative thread pool so a slow/beachballing app cannot starve actors.
+    private let axQueue = DispatchQueue(label: "com.thegrid.reconciler.ax", qos: .utility)
 
     // Dependencies (set via setup)
     // Live AX window lookup, injected so the admission gate can be driven in
@@ -51,11 +253,6 @@ class GridReconciler: StateEventHandler {
     private weak var stateProvider: (any StateProvider)?
     private weak var borderRenderer: (any BorderRendering)?
 
-    // Weak references to GridApply and GridFocus for picker-launched window handling
-    private weak var gridApply: GridApply?
-    private weak var gridFocus: GridFocus?
-    private weak var windowController: (any WindowController)?
-
     // Strong reference to StateValidator — GridReconciler is the owning reference
     // that keeps the validator (and its periodic timer) alive for process lifetime
     private var stateValidator: StateValidator?
@@ -64,28 +261,7 @@ class GridReconciler: StateEventHandler {
     // and corrects drift from late/stale events.
     private var sweepTimer: DispatchSourceTimer?
     private let sweepInterval: TimeInterval = 0.3
-    // When the running sweep Task started; nil when none runs. A tick that
-    // finds a sweep running is skipped, so a sweep stuck on a slow app's AX
-    // call can't overlap the next one and write the same bookkeeping from two
-    // threads. A claim older than sweepStaleAfter is ignored, so a sweep that
-    // never finishes can't switch sweeping off. Guarded by refLock.
-    private var sweepStartedAt: CFAbsoluteTime?
     private let sweepStaleAfter: CFAbsoluteTime = 10
-
-    // Guards the Task references (wakeValidationTask, membershipSweepTask,
-    // geometryReapplyTask), sweepStartedAt and the fence. This class is not an
-    // actor and handle() runs on the global pool, so these are written from
-    // parallel threads; an unguarded double release of a Task corrupts the
-    // heap. Never held across an await.
-    private let refLock = NSLock()
-
-    // Guards user commands during sleep/wake recovery.
-    // Non-nil only while handleSystemWake is in progress.
-    // Commands call awaitWakeCompletion() to wait for this to finish.
-    private var wakeValidationTask: Task<Void, Never>? = nil
-
-    // One-shot target: next tileable window created on target space claims this cell
-    private var pendingLaunchTarget: PendingLaunchTarget?
 
     // #41: windows that classified as not_standard (e.g. AXStandardWindow with no
     // fullscreen button) at creation, tracked with the timestamp first seen.
@@ -99,19 +275,6 @@ class GridReconciler: StateEventHandler {
     // bail -> expired forever (163 times over 8 hours for one window).
     private var notStandardExpired: Set<UInt32> = []
 
-    // FIX 1 / DW-D2: windows deliberately moved across spaces, with the move
-    // timestamp. StateManager's cached space list (wmState.windows[wid].spaces)
-    // is refreshed only on the ~3s poll or a display-crossing frame write, so
-    // it lags the async move by up to that long (a fresh SkyLight query flips
-    // in ~30ms; the cache is what is slow). sweepDisplacedWindows would
-    // otherwise see the just-moved window as "displaced" and migrate its
-    // GridState assignment back — bouncing the move. A window within this
-    // grace is exempt from displaced-sweep correction until the cache catches
-    // up. Written from commands and read by the membership sweep, which run
-    // in parallel (handle() is not serialized). Not yet guarded; see
-    // docs/findings-log-audit-2026-10.md.
-    private var crossMoveGrace: [UInt32: CFAbsoluteTime] = [:]
-
     // Grace span for crossMoveGrace. 5s covers the ~3s cache poll lag with
     // margin (matches the fence-timeout magnitude).
     private let crossMoveGraceSeconds: CFAbsoluteTime = 5.0
@@ -119,33 +282,11 @@ class GridReconciler: StateEventHandler {
     // Timeout for pending launch target (app may take time to launch)
     private let pendingLaunchTimeout: CFAbsoluteTime = 15.0
 
-    // Ref-counted suppression for bulk operations (layout apply, picker, terminal, focus).
-    // Managed exclusively via executeAction/beginAction/endAction -- no direct access.
-    // Multiple callers can nest suppress/unsuppress without interfering.
-    // Mirrored to FocusOwnership on every change so StateManager -- the other
-    // consumer of a focus event, and the one that writes state.metadata -- can
-    // decline an external focus assertion while an action owns focus. Kept as a
-    // didSet rather than mirrored at each mutation site so the two cannot drift.
-    private var suppressionDepth: Int = 0 {
-        didSet { FocusOwnership.shared.set(depth: suppressionDepth) }
-    }
-    private var suppressReconciliation: Bool { suppressionDepth > 0 }
-
-    // Per-window fencing: OS focus events for fenced windows are dropped
-    // until released or expired. Replaces the old move cooldown model.
-    // Refcounted (DW-1.3, #14): overlapping moves of the same window each
-    // acquire; the entry is removed only when the refcount returns to zero, so
-    // one move releasing does not strip another in-flight move's fence.
-    private var fence = RefcountedFence(timeout: 5.0)
-
-    // Monotonic generation counter (DW-1.7): bumped on each action entry so
-    // handlers / the focus sweep can detect a stale pre-await snapshot.
-    // Primitive consumed by later phases (P2/P3).
-    private var generationCounter = GenerationCounter()
+    private nonisolated var suppressReconciliation: Bool { syncState.isSuppressed }
 
     // Current action generation. A handler snapshots this before an await and
     // re-reads it afterward; a change means an action ran in between.
-    var generation: UInt64 { generationCounter.current }
+    nonisolated var generation: UInt64 { syncState.generation }
 
     // Events (windowCreated/windowDestroyed) that arrived while suppressed are
     // queued here (DW-1.6, #12) instead of being dropped, then replayed in
@@ -169,19 +310,27 @@ class GridReconciler: StateEventHandler {
         }
     }
 
-    // Consume-once action tokens (DW-1.4, #4). A long-lived session token is
-    // minted by beginAction and consumed exactly once by endAction; a second
-    // endAction for the same token (e.g. a racing @nudge exit) is rejected and
-    // does NOT decrement another session's suppression.
-    private var actionTokens = ActionTokenRegistry()
-
     init() {}
+
+    deinit {
+        sweepTimer?.cancel()
+    }
+
+    // Run live AX window lookup off the Swift cooperative thread pool.
+    private func queryAXWindowIDs(pid: pid_t) async -> Set<UInt32>? {
+        let lookup = self.axWindowIDs
+        return await withCheckedContinuation { continuation in
+            axQueue.async {
+                continuation.resume(returning: lookup(pid))
+            }
+        }
+    }
 
     // MARK: - Public API
 
     // Opaque token returned by beginAction, consumed by endAction.
     // Carries a unique id so endAction can consume it exactly once.
-    struct ActionToken {
+    struct ActionToken: Sendable {
         let id: UInt64
         let label: String
         let startTime: CFAbsoluteTime
@@ -199,7 +348,7 @@ class GridReconciler: StateEventHandler {
     //
     // Error handling: if body throws, still unsuppress and sync (borders should reflect
     // whatever partial state change happened).
-    func executeAction<T>(
+    nonisolated func executeAction<T>(
         label: String,
         syncBorders: Bool = true,
         body: () async throws -> T
@@ -207,25 +356,20 @@ class GridReconciler: StateEventHandler {
         jlog("action.start", data: ["label": label])
 
         // 1. Suppress reconciler + bump the action generation (DW-1.7)
-        suppressionDepth += 1
-        generationCounter.bump()
+        syncState.enterAction()
 
         // 2. Execute the caller's work
         do {
             let result = try await body()
 
             // 3. Unsuppress
-            suppressionDepth = max(0, suppressionDepth - 1)
+            let reachedZero = syncState.exitAction()
 
             // 4. At depth 0: replay any events queued during suppression (DW-1.6),
             //    then sweep + sync borders. Replay drains BEFORE border sync so the
             //    newly-adopted/removed windows are reflected.
-            if suppressionDepth == 0 {
-                await replaySuppressedEvents()
-                if syncBorders {
-                    await sweepDisplacedWindows()
-                    await syncBordersForCurrentSpace()
-                }
+            if reachedZero {
+                await onSuppressionLifted(syncBorders: syncBorders)
             }
 
             jlog("action.end", data: ["label": label])
@@ -234,14 +378,10 @@ class GridReconciler: StateEventHandler {
         } catch {
             // Still unsuppress on error — and still drain the suppressed queue so a
             // throwing body does not strand queued create/destroy events.
-            suppressionDepth = max(0, suppressionDepth - 1)
+            let reachedZero = syncState.exitAction()
 
-            if suppressionDepth == 0 {
-                await replaySuppressedEvents()
-                if syncBorders {
-                    await sweepDisplacedWindows()
-                    await syncBordersForCurrentSpace()
-                }
+            if reachedZero {
+                await onSuppressionLifted(syncBorders: syncBorders)
             }
 
             jlog("action.err", data: ["label": label, "err": "\(error)"])
@@ -255,15 +395,21 @@ class GridReconciler: StateEventHandler {
         }
     }
 
+    private func onSuppressionLifted(syncBorders: Bool) async {
+        await replaySuppressedEvents()
+        if syncBorders {
+            await sweepDisplacedWindows()
+            await syncBordersForCurrentSpace()
+        }
+    }
+
     // beginAction: start a long-lived suppression session.
     // Returns an ActionToken that must be passed to endAction when the session ends.
     // Used by nudge mode where suppression spans multiple keystrokes.
-    func beginAction(label: String) -> ActionToken {
-        suppressionDepth += 1
-        generationCounter.bump()
-        let consumable = actionTokens.begin(label: label)
-        jlog("action.begin", data: ["label": label, "depth": suppressionDepth])
-        return ActionToken(id: consumable.id, label: label, startTime: consumable.startTime)
+    nonisolated func beginAction(label: String) -> ActionToken {
+        let (token, depth) = syncState.beginAction(label: label)
+        jlog("action.begin", data: ["label": label, "depth": depth])
+        return token
     }
 
     // endAction: end a long-lived suppression session started by beginAction.
@@ -271,28 +417,24 @@ class GridReconciler: StateEventHandler {
     // Consume-once (DW-1.4, #4): a token already consumed by an earlier endAction
     // is rejected here, so a racing duplicate exit cannot strip another session's
     // suppression.
-    func endAction(_ token: ActionToken, syncBorders: Bool = true) {
-        guard actionTokens.consume(id: token.id) else {
+    nonisolated func endAction(_ token: ActionToken, syncBorders: Bool = true) {
+        let (consumed, underflow, depth) = syncState.endAction(token)
+        guard consumed else {
             jlog("warn.action.end.consumed", data: ["label": token.label])
             return
         }
-        if suppressionDepth <= 0 {
+        if underflow {
             jlog("warn.action.end.underflow", data: ["label": token.label])
         }
-        suppressionDepth = max(0, suppressionDepth - 1)
         jlog("action.end", data: [
             "label": token.label,
-            "depth": suppressionDepth,
+            "depth": depth,
             "dur_ms": Int((CFAbsoluteTimeGetCurrent() - token.startTime) * 1000),
         ])
-        if suppressionDepth == 0 {
+        if depth == 0 {
             Task { [weak self] in
                 guard let self else { return }
-                await self.replaySuppressedEvents()
-                if syncBorders {
-                    await self.sweepDisplacedWindows()
-                    await self.syncBordersForCurrentSpace()
-                }
+                await self.onSuppressionLifted(syncBorders: syncBorders)
             }
         }
     }
@@ -327,7 +469,7 @@ class GridReconciler: StateEventHandler {
     // Scan StateManager windows for tileables absent from every GridState cell
     // and adopt them (DW-4.8 / #12). Runs only at suppressionDepth 0.
     func adoptUntrackedTileables() async {
-        guard suppressionDepth == 0 else { return }
+        guard !suppressReconciliation else { return }
         guard let gridState, let stateProvider else { return }
 
         let wmState = await stateProvider.getState()
@@ -365,7 +507,7 @@ class GridReconciler: StateEventHandler {
         // the pruner asks, and abstain on the same unknowns.
         var absent: [Int] = []
         for (pid, candidates) in candidatesByPID {
-            guard let axWindowIDs = self.axWindowIDs(pid) else {
+            guard let axWindowIDs = await queryAXWindowIDs(pid: pid) else {
                 // Unknown, not empty: the app is busy or unreachable. Adopt
                 // nothing this pass rather than guess.
                 continue
@@ -409,14 +551,14 @@ class GridReconciler: StateEventHandler {
     // Fence one or more windows so OS focus events for them are dropped.
     // Called by move commands before they begin mutating state.
     // reason: logging context only (not stored).
-    func acquireFence(windowIDs: Set<UInt32>, reason: String) {
+    nonisolated func acquireFence(windowIDs: Set<UInt32>, reason: String) {
         guard !windowIDs.isEmpty else {
             jlog("warn.fence.empty", msg: "acquireFence called with empty set")
             return
         }
         let now = CFAbsoluteTimeGetCurrent()
         for windowID in windowIDs.sorted() {
-            let depth = refLock.withLock { fence.acquire(windowID, now: now) }
+            let depth = syncState.acquireFence(windowID, now: now)
             jlog("fence.acquire", data: [
                 "wid": Int(windowID),
                 "depth": depth,
@@ -428,9 +570,9 @@ class GridReconciler: StateEventHandler {
     // Release fence for specific windows. Called after border sync completes.
     // Refcounted: the window stays fenced until every overlapping acquire has
     // released (depth 0). Releasing an unheld window is a logged no-op.
-    func releaseFence(windowIDs: Set<UInt32>) {
+    nonisolated func releaseFence(windowIDs: Set<UInt32>) {
         for windowID in windowIDs.sorted() {
-            let depth = refLock.withLock { fence.release(windowID) }
+            let depth = syncState.releaseFence(windowID)
             jlog("fence.release", data: [
                 "wid": Int(windowID),
                 "depth": depth,
@@ -441,14 +583,13 @@ class GridReconciler: StateEventHandler {
     // FIX 1 / DW-D2: record a deliberate cross-space move so the displaced
     // sweep exempts this window until the SLS space query catches up. Called
     // synchronously from GridWindowMove.moveWindowCrossDisplay after the move
-    // succeeds (mirrors acquireFence). Not single-threaded: crossMoveGrace is
-    // also read by the membership sweep in parallel and is not yet guarded.
-    func noteCrossSpaceMove(_ windowID: UInt32) {
-        crossMoveGrace[windowID] = CFAbsoluteTimeGetCurrent()
+    // succeeds (mirrors acquireFence). Guarded by syncState's lock.
+    nonisolated func noteCrossSpaceMove(_ windowID: UInt32) {
+        syncState.noteCrossSpaceMove(windowID, at: CFAbsoluteTimeGetCurrent())
     }
 
-    func setPendingLaunchTarget(_ target: PendingLaunchTarget?) {
-        pendingLaunchTarget = target
+    nonisolated func setPendingLaunchTarget(_ target: PendingLaunchTarget?) {
+        syncState.setPendingLaunchTarget(target)
         if let target {
             jlog("reconcile.pending.set", data: ["spaceID": target.spaceID, "cellID": target.cellID])
         }
@@ -458,30 +599,28 @@ class GridReconciler: StateEventHandler {
     // silently-failed picker launch (uninstalled / stale app) leaves the target
     // armed for the full 15s timeout, guaranteed to hijack the next unrelated
     // window the user opens.
-    func clearPendingLaunchTarget(reason: String) {
-        guard pendingLaunchTarget != nil else { return }
-        pendingLaunchTarget = nil
+    nonisolated func clearPendingLaunchTarget(reason: String) {
+        guard syncState.clearPendingLaunchTarget() else { return }
         jlog("warn.pick.launch_fail", data: ["reason": reason])
     }
 
     // Update the PID on the live pending target once NSWorkspace fires its completion.
     // No-op if the target was already consumed (nil) by the time PID arrives.
-    func updatePendingLaunchTargetPID(_ pid: pid_t) {
-        guard pendingLaunchTarget != nil else { return }
-        pendingLaunchTarget?.pid = pid
+    nonisolated func updatePendingLaunchTargetPID(_ pid: pid_t) {
+        guard syncState.updatePendingLaunchTargetPID(pid) else { return }
         jlog("reconcile.pending.pid", data: ["pid": pid])
     }
 
-    func setApply(_ apply: GridApply) {
-        self.gridApply = apply
+    nonisolated func setApply(_ apply: GridApply) {
+        syncState.setApply(apply)
     }
 
-    func setFocus(_ focus: GridFocus) {
-        self.gridFocus = focus
+    nonisolated func setFocus(_ focus: GridFocus) {
+        syncState.setFocus(focus)
     }
 
-    func setWindowController(_ controller: any WindowController) {
-        self.windowController = controller
+    nonisolated func setWindowController(_ controller: any WindowController) {
+        syncState.setWindowController(controller)
     }
 
     func setValidator(_ validator: StateValidator) {
@@ -493,15 +632,15 @@ class GridReconciler: StateEventHandler {
     // Called by GridCommandRouter before processing any command.
     // If wake validation is in progress, suspends the caller until it finishes.
     // Fast path (common case): wakeValidationTask is nil, returns immediately.
-    func awaitWakeCompletion() async {
-        let task = refLock.withLock { wakeValidationTask }
+    nonisolated func awaitWakeCompletion() async {
+        let task = syncState.getWakeValidationTask()
         await task?.value
     }
 
     // Check if a window is currently fenced (not expired).
     // Lazily cleans up expired entries.
-    private func isWindowFenced(_ windowID: UInt32) -> Bool {
-        refLock.withLock { fence.isFenced(windowID) }
+    private nonisolated func isWindowFenced(_ windowID: UInt32) -> Bool {
+        syncState.isFenced(windowID)
     }
 
     // isCellMateOfFencedWindow: returns true if windowID shares a cell (in any
@@ -513,7 +652,7 @@ class GridReconciler: StateEventHandler {
         guard let gridState else { return false }
 
         // Collect active (non-expired) fenced window IDs.
-        let activeFencedIDs = refLock.withLock { fence.activeWindows() }
+        let activeFencedIDs = syncState.activeFencedWindows()
 
         // Fast path: no active fences (normal operation outside of moves).
         if activeFencedIDs.isEmpty { return false }
@@ -572,20 +711,12 @@ class GridReconciler: StateEventHandler {
         source.setEventHandler { [weak self] in
             guard let self else { return }
             let now = CFAbsoluteTimeGetCurrent()
-            let claimed = self.refLock.withLock {
-                if let started = self.sweepStartedAt, now - started <= self.sweepStaleAfter {
-                    return false
-                }
-                self.sweepStartedAt = now
-                return true
-            }
+            let claimed = self.syncState.tryClaimSweep(now: now, staleAfter: self.sweepStaleAfter)
             guard claimed else { return }
             Task {
                 defer {
                     // A stale sweep finishing late must not clear a newer claim.
-                    self.refLock.withLock {
-                        if self.sweepStartedAt == now { self.sweepStartedAt = nil }
-                    }
+                    self.syncState.releaseSweep(startedAt: now)
                 }
                 await self.focusSweep()
                 await self.rejectedWindowSweep()
@@ -711,7 +842,7 @@ class GridReconciler: StateEventHandler {
 
         var axByPID: [pid_t: AXLookup] = [:]
         for candidate in candidates + staleSubrole where axByPID[candidate.state.pid] == nil {
-            axByPID[candidate.state.pid] = AXLookup(self.axWindowIDs(candidate.state.pid))
+            axByPID[candidate.state.pid] = AXLookup(await queryAXWindowIDs(pid: candidate.state.pid))
         }
 
         // Re-query the latched subrole for windows AX still exposes. Safe to do
@@ -753,7 +884,7 @@ class GridReconciler: StateEventHandler {
                 "h": windowState.frame.height,
             ])
 
-            if pendingLaunchTarget != nil {
+            if syncState.hasPendingLaunchTarget() {
                 await handlePendingLaunchWindow(wid, windowState.pid)
             } else {
                 await handleWindowCreated(wid, windowState.pid)
@@ -828,7 +959,7 @@ class GridReconciler: StateEventHandler {
         // Check pending launch target for windowCreated BEFORE suppression guard.
         // Picker-launched windows must be claimed even during move suppression.
         if case .windowCreated(let windowID, let pid) = event {
-            if pendingLaunchTarget != nil {
+            if syncState.hasPendingLaunchTarget() {
                 await handlePendingLaunchWindow(windowID, pid)
                 return
             }
@@ -1092,7 +1223,8 @@ class GridReconciler: StateEventHandler {
         if let override = _test_appRuleOverride {
             appRules = override
         } else {
-            appRules = await MainActor.run { gridConfig?.appRules ?? [] }
+            let config = gridConfig
+            appRules = await MainActor.run { config?.appRules ?? [] }
         }
         let bundleID = wmState.applications[String(windowState.pid)]?.bundleIdentifier
         let lockedCell = getLockedCell(
@@ -1105,7 +1237,7 @@ class GridReconciler: StateEventHandler {
             // Try current space first
             if assignments[lockedCell] != nil {
                 await gridState.assignWindow(windowID, toCellID: lockedCell, inSpace: spaceID)
-                try? await gridApply?.applyCellLayout(spaceID: spaceID, cellID: lockedCell)
+                try? await syncState.getApply()?.applyCellLayout(spaceID: spaceID, cellID: lockedCell)
                 await syncBordersForCurrentSpace()
                 jlog("reconcile.win.create.locked", data: [
                     "wid": windowID,
@@ -1127,7 +1259,7 @@ class GridReconciler: StateEventHandler {
                     let displayUUID = findDisplayUUIDForSpace(otherSpaceID, from: wmState)
                     if let displayUUID {
                         // The locked cell's space is currently visible — position now.
-                        try? await gridApply?.applyCellLayout(spaceID: otherSpaceID, cellID: lockedCell)
+                        try? await syncState.getApply()?.applyCellLayout(spaceID: otherSpaceID, cellID: lockedCell)
                         await syncBordersForSpace(otherSpaceID, displayUUID: displayUUID)
                         jlog("reconcile.win.create.locked", data: [
                             "wid": windowID,
@@ -1145,7 +1277,7 @@ class GridReconciler: StateEventHandler {
                         // space becomes active).
                         var moved = false
                         if let targetSpaceNum = UInt64(otherSpaceID) {
-                            moved = windowController?.moveWindowToSpace(
+                            moved = syncState.getWindowController()?.moveWindowToSpace(
                                 windowID: windowID, spaceID: targetSpaceNum
                             ) ?? false
                         }
@@ -1198,7 +1330,7 @@ class GridReconciler: StateEventHandler {
             // laying it out there could pull it across displays.
             if !windowState.spaces.isEmpty,
                wmState.displays.contains(where: { String($0.currentSpaceID) == spaceID }) {
-                try? await gridApply?.applyCellLayout(spaceID: spaceID, cellID: targetCell)
+                try? await syncState.getApply()?.applyCellLayout(spaceID: spaceID, cellID: targetCell)
             }
 
             // Sync borders after assignment
@@ -1212,8 +1344,7 @@ class GridReconciler: StateEventHandler {
     // Only restores when no newer target was armed during the await (a fresh
     // pick takes precedence over a stale re-arm).
     private func restorePendingTarget(_ target: PendingLaunchTarget) {
-        guard pendingLaunchTarget == nil else { return }
-        pendingLaunchTarget = target
+        syncState.restorePendingLaunchTarget(target)
     }
 
     private func handlePendingLaunchWindow(_ windowID: UInt32, _ pid: pid_t) async {
@@ -1222,12 +1353,11 @@ class GridReconciler: StateEventHandler {
         // path and the 300ms sweep) cannot both observe it non-nil and both
         // claim the same cell. Skip paths re-arm via restorePendingTarget so a
         // later real window can still claim it.
-        guard let target = pendingLaunchTarget else {
+        guard let target = syncState.takePendingLaunchTarget() else {
             // No target (race condition safety) -- fall through
             await handleWindowCreated(windowID, pid)
             return
         }
-        pendingLaunchTarget = nil
 
         // Timeout -- target is stale; drop it and fall through (unrecoverable).
         let elapsed = CFAbsoluteTimeGetCurrent() - target.createdAt
@@ -1309,7 +1439,7 @@ class GridReconciler: StateEventHandler {
                 await handleWindowCreated(windowID, pid)
                 return
             }
-            let moved = windowController?.moveWindowToSpace(windowID: windowID, spaceID: targetSpaceNum) ?? false
+            let moved = syncState.getWindowController()?.moveWindowToSpace(windowID: windowID, spaceID: targetSpaceNum) ?? false
             if !moved {
                 jlog("reconcile.pending.space.mismatch", data: [
                     "expected": target.spaceID,
@@ -1339,10 +1469,10 @@ class GridReconciler: StateEventHandler {
         await gridState.setFocus(spaceID: target.spaceID, cellID: target.cellID, windowIndex: 0)
 
         // Apply layout to position all windows in the cell
-        try? await gridApply?.applyCellLayout(spaceID: target.spaceID, cellID: target.cellID)
+        try? await syncState.getApply()?.applyCellLayout(spaceID: target.spaceID, cellID: target.cellID)
 
         // Focus the new window via accessibility
-        _ = try? await gridFocus?.focusWindowByID(windowID)
+        _ = try? await syncState.getFocus()?.focusWindowByID(windowID)
 
         // Sync borders to reflect new assignment
         await syncBordersForCurrentSpace()
@@ -1530,7 +1660,7 @@ class GridReconciler: StateEventHandler {
             // a cell under the cursor. Capped (~35s) so a latched button can't
             // turn the sweeps off.
             if NSEvent.pressedMouseButtons != 0 && dragDeferrals < 10 {
-                self.scheduleMembershipSweep(dragDeferrals: dragDeferrals + 1)
+                await self.scheduleMembershipSweep(dragDeferrals: dragDeferrals + 1)
                 return
             }
             await self.adoptUntrackedTileables()
@@ -1540,19 +1670,18 @@ class GridReconciler: StateEventHandler {
             guard !Task.isCancelled, !self.suppressReconciliation else { return }
             await self.sweepDisplacedWindows()
         }
-        let previous = refLock.withLock {
-            let old = membershipSweepTask
-            membershipSweepTask = task
-            return old
-        }
+        let previous = membershipSweepTask
+        membershipSweepTask = task
         previous?.cancel()
     }
 
     // Config file saved and reloaded. Re-check untracked windows now, so a new
     // appRules `tile: true` takes effect a few seconds after saving instead of
     // waiting for the next hotkey or window move.
-    func handleConfigReload() {
-        scheduleMembershipSweep()
+    nonisolated func handleConfigReload() {
+        Task {
+            await self.scheduleMembershipSweep()
+        }
     }
 
     // Debounce window for geometry-only display reconfiguration (#25). Multiple
@@ -1575,17 +1704,14 @@ class GridReconciler: StateEventHandler {
             guard let self else { return }
             try? await Task.sleep(for: .milliseconds(300))
             if Task.isCancelled { return }
-            let errors = await self.gridApply?.refreshAllDisplays(displayFilter: displayUUID) ?? []
+            let errors = await self.syncState.getApply()?.refreshAllDisplays(displayFilter: displayUUID) ?? []
             if !errors.isEmpty {
                 jlog("warn.reconcile.dsp.geometry.errors",
                      data: ["display": displayUUID, "errorCount": errors.count])
             }
         }
-        let previous = refLock.withLock {
-            let old = geometryReapplyTask
-            geometryReapplyTask = task
-            return old
-        }
+        let previous = geometryReapplyTask
+        geometryReapplyTask = task
         previous?.cancel()
     }
 
@@ -1638,7 +1764,7 @@ class GridReconciler: StateEventHandler {
             // after sleep. refreshAllDisplays does not throw — failures
             // are returned as a per-display error array.
             jlog("reconcile.wake.refresh.start")
-            let refreshErrors = await self.gridApply?.refreshAllDisplays() ?? []
+            let refreshErrors = await self.syncState.getApply()?.refreshAllDisplays() ?? []
             if !refreshErrors.isEmpty {
                 jlog("warn.reconcile.wake.refresh.errors",
                      data: ["errorCount": refreshErrors.count])
@@ -1649,7 +1775,7 @@ class GridReconciler: StateEventHandler {
 
             jlog("reconcile.wake.done")
         }
-        refLock.withLock { wakeValidationTask = task }
+        syncState.setWakeValidationTask(task)
 
         // Await the task so handleSystemWake() itself doesn't return until
         // everything is done. This preserves the existing guarantee that wake
@@ -1659,7 +1785,7 @@ class GridReconciler: StateEventHandler {
         // Clear the task reference so subsequent commands pass through
         // immediately. Done here rather than inside the task, which could
         // finish before the assignment above and race it.
-        refLock.withLock { wakeValidationTask = nil }
+        syncState.setWakeValidationTask(nil)
     }
 
     private func handleWindowMoved(_ windowID: UInt32, _ frame: CGRect) async {
@@ -1682,7 +1808,7 @@ class GridReconciler: StateEventHandler {
         guard isTileable(window: windowState) else { return }
 
         // Third admission door -- gate it on the same live oracle.
-        guard let axWindowIDs = self.axWindowIDs(windowState.pid),
+        guard let axWindowIDs = await queryAXWindowIDs(pid: windowState.pid),
               axWindowIDs.contains(windowID) else {
             jlog("reconcile.unreject.skip", data: ["wid": Int(windowID), "reason": "ax_absent"])
             return
@@ -1692,7 +1818,7 @@ class GridReconciler: StateEventHandler {
         lastAXAbsentSkipped.remove(windowID)
         jlog("reconcile.win.unrejected", data: ["wid": windowID, "w": frame.width, "h": frame.height])
 
-        if pendingLaunchTarget != nil {
+        if syncState.hasPendingLaunchTarget() {
             await handlePendingLaunchWindow(windowID, windowState.pid)
         } else {
             await handleWindowCreated(windowID, windowState.pid)
@@ -1789,7 +1915,7 @@ class GridReconciler: StateEventHandler {
         // Reapply layouts and sync borders for the reconnected display.
         // refreshAllDisplays handles: find active space, check layout,
         // reapply window positions, sync borders.
-        let errors = await gridApply?.refreshAllDisplays(displayFilter: displayUUID) ?? []
+        let errors = await syncState.getApply()?.refreshAllDisplays(displayFilter: displayUUID) ?? []
 
         if !errors.isEmpty {
             jlog("warn.reconcile.display.connect.errors",
@@ -2127,7 +2253,8 @@ class GridReconciler: StateEventHandler {
         if let override = _test_appRuleOverride {
             appRules = override
         } else {
-            appRules = await MainActor.run { gridConfig?.appRules ?? [] }
+            let config = gridConfig
+            appRules = await MainActor.run { config?.appRules ?? [] }
         }
         let lockedCells = lockedCellIDs(appRules: appRules)
 
@@ -2138,8 +2265,9 @@ class GridReconciler: StateEventHandler {
             // from displaced-sweep correction until its grace expires (by which
             // time the lagging SLS space query catches up). Skipping here
             // prevents the just-moved window bouncing back to its origin space.
+            let movedAt = syncState.crossMoveMovedAt(wid)
             if GraceWindowPolicy.withinCrossMoveGrace(
-                movedAt: crossMoveGrace[wid],
+                movedAt: movedAt,
                 now: sweepNow,
                 graceSeconds: crossMoveGraceSeconds
             ) {
@@ -2150,8 +2278,8 @@ class GridReconciler: StateEventHandler {
                 continue
             }
             // Prune an expired cross-move grace entry once it no longer gates.
-            if crossMoveGrace[wid] != nil {
-                crossMoveGrace[wid] = nil
+            if movedAt != nil {
+                syncState.clearCrossMoveGrace(wid)
             }
 
             // Resolve the space GridState believes this window is on
@@ -2219,13 +2347,14 @@ class GridReconciler: StateEventHandler {
 
         // Apply cell layout for both target and vacated source cells so that
         // window geometry matches the new assignments (#19).
+        let apply = syncState.getApply()
         for migration in migrations {
-            try? await gridApply?.applyCellLayout(
+            try? await apply?.applyCellLayout(
                 spaceID: migration.targetSpaceID,
                 cellID: migration.targetCell
             )
             if !migration.sourceCell.isEmpty {
-                try? await gridApply?.applyCellLayout(
+                try? await apply?.applyCellLayout(
                     spaceID: migration.sourceSpaceID,
                     cellID: migration.sourceCell
                 )
@@ -2251,13 +2380,13 @@ class GridReconciler: StateEventHandler {
 
     // _test_pendingLaunchTarget: read the current pending launch target.
     // Used only in tests to assert target-survival (skip-not-consume) behavior.
-    func _test_pendingLaunchTarget() -> PendingLaunchTarget? {
-        pendingLaunchTarget
+    nonisolated func _test_pendingLaunchTarget() -> PendingLaunchTarget? {
+        syncState.getPendingLaunchTarget()
     }
 
     // _test_setPendingLaunchTarget: arm a pending target directly (DW-4.2/4.3).
-    func _test_setPendingLaunchTarget(_ target: PendingLaunchTarget?) {
-        pendingLaunchTarget = target
+    nonisolated func _test_setPendingLaunchTarget(_ target: PendingLaunchTarget?) {
+        syncState.setPendingLaunchTarget(target)
     }
 
     // _test_handlePendingLaunchWindow: drive the pending-launch path (DW-4.2/4.3).
@@ -2271,23 +2400,23 @@ class GridReconciler: StateEventHandler {
 
     // _test_noteCrossSpaceMove: record a cross-space move at an explicit time
     // so the grace gate can be exercised deterministically (DW-D2).
-    func _test_noteCrossSpaceMove(_ windowID: UInt32, at time: CFAbsoluteTime) {
-        crossMoveGrace[windowID] = time
+    nonisolated func _test_noteCrossSpaceMove(_ windowID: UInt32, at time: CFAbsoluteTime) {
+        syncState.noteCrossSpaceMove(windowID, at: time)
     }
 
     // _test_shouldSkipDisplacedForGrace: drive the real grace map through the
     // real predicate exactly as sweepDisplacedWindows does (DW-D2).
-    func _test_shouldSkipDisplacedForGrace(wid: UInt32, now: CFAbsoluteTime) -> Bool {
+    nonisolated func _test_shouldSkipDisplacedForGrace(wid: UInt32, now: CFAbsoluteTime) -> Bool {
         GraceWindowPolicy.withinCrossMoveGrace(
-            movedAt: crossMoveGrace[wid],
+            movedAt: syncState.crossMoveMovedAt(wid),
             now: now,
             graceSeconds: crossMoveGraceSeconds
         )
     }
 
     // _test_setWindowController: inject the WindowController port (DW-4.4).
-    func _test_setWindowController(_ controller: any WindowController) {
-        self.windowController = controller
+    nonisolated func _test_setWindowController(_ controller: any WindowController) {
+        syncState.setWindowController(controller)
     }
 
     // _test_notStandardGraceSweep: drive the grace re-evaluation sweep (DW-4.6).
@@ -2322,10 +2451,10 @@ class GridReconciler: StateEventHandler {
     }
 
     // _test_suppressionDepth: current suppression depth, for action-token tests (DW-1.4).
-    var _test_suppressionDepth: Int { suppressionDepth }
+    nonisolated var _test_suppressionDepth: Int { syncState.suppressionDepthValue }
 
     // _test_isFenced: whether windowID is currently fenced (DW-1.3).
-    func _test_isFenced(_ windowID: UInt32) -> Bool {
+    nonisolated func _test_isFenced(_ windowID: UInt32) -> Bool {
         isWindowFenced(windowID)
     }
 
@@ -2336,7 +2465,7 @@ class GridReconciler: StateEventHandler {
     // _test_handle: drive the public StateEventHandler entry point so a test can
     // exercise the suppressed-event queueing branch through real wiring.
     // _test_isWindowFenced: read the fence from a test.
-    func _test_isWindowFenced(_ windowID: UInt32) -> Bool {
+    nonisolated func _test_isWindowFenced(_ windowID: UInt32) -> Bool {
         isWindowFenced(windowID)
     }
 
@@ -2405,7 +2534,7 @@ class GridReconciler: StateEventHandler {
     }
 
     // _test_setGridApply: inject a GridApply instance with test hooks (DW-5.3).
-    func _test_setGridApply(_ apply: GridApply) {
-        self.gridApply = apply
+    nonisolated func _test_setGridApply(_ apply: GridApply) {
+        syncState.setApply(apply)
     }
 }

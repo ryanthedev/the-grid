@@ -46,8 +46,8 @@ final class StaleSubroleRecoveryTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
         let mock = MockStateProvider(state: wmState)
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
-        reconciler._test_setAXWindowIDs { pid in pid == poisoned.pid ? [poisoned.id] : [] }
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setAXWindowIDs { pid in pid == poisoned.pid ? [poisoned.id] : [] }
         return (reconciler, gridState, mock)
     }
 
@@ -115,8 +115,8 @@ final class StaleSubroleRecoveryTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
         let mock = MockStateProvider(state: wmState)
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
-        reconciler._test_setAXWindowIDs { _ in [] }   // alive, zero AX windows
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setAXWindowIDs { _ in [] }   // alive, zero AX windows
         await gridState.rejectWindow(1130)
 
         await reconciler._test_rejectedWindowSweep()

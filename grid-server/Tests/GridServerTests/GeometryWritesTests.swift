@@ -299,7 +299,7 @@ final class GeometryWritesTests: XCTestCase {
         }
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
+        await reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
         reconciler._test_setGridApply(gridApply)
 
         await reconciler._test_sweepDisplacedWindows()
@@ -334,7 +334,7 @@ final class GeometryWritesTests: XCTestCase {
         await gridState._test_setCells(spaceID: "2", cellIDs: ["main"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
+        await reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
         reconciler._test_setGridApply(GridApply())
 
         await reconciler._test_sweepDisplacedWindows()
@@ -368,9 +368,9 @@ final class GeometryWritesTests: XCTestCase {
         await gridState._test_setCells(spaceID: "2", cellIDs: ["main"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
+        await reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
         reconciler._test_setGridApply(GridApply())
-        reconciler._test_setAXWindowIDs { _ in [100] }
+        await reconciler._test_setAXWindowIDs { _ in [100] }
 
         await reconciler._test_handle(.windowMoved(windowID: 100, frame: win.frame))
         try await Task.sleep(for: .milliseconds(4000))
@@ -443,7 +443,7 @@ final class GeometryWritesTests: XCTestCase {
         defer { JSONLogger.shared._test_observer = nil }
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(
+        await reconciler._test_setup(
             stateProvider: stateProvider,
             gridState: gridState,
             lockedRules: appRules

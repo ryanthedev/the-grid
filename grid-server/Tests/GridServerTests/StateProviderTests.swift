@@ -3,34 +3,50 @@ import XCTest
 
 // MockStateProvider: test fake that returns a canned WindowManagerState.
 // Conforms to StateProvider so it can be injected into Grid* consumers.
-// @unchecked Sendable: tests are single-threaded; no real concurrency.
+// Thread-safe via lock so concurrency tests can share one provider across tasks.
 final class MockStateProvider: StateProvider, @unchecked Sendable {
-    var state: WindowManagerState
+    private let lock = NSLock()
+    private var _state: WindowManagerState
+    private var _refreshStates: [String: WindowState] = [:]
+    private var _refreshCalls: [UInt32] = []
+
+    var state: WindowManagerState {
+        get { lock.withLock { _state } }
+        set { lock.withLock { _state = newValue } }
+    }
 
     // Fresh AX state returned by refreshWindowAXProperties, keyed by window id.
     // Lets a test make getState() (stale snapshot) and the AX re-query disagree,
     // simulating an app whose window buttons populate after creation (#41).
-    var refreshStates: [String: WindowState] = [:]
+    var refreshStates: [String: WindowState] {
+        get { lock.withLock { _refreshStates } }
+        set { lock.withLock { _refreshStates = newValue } }
+    }
 
     // Window ids passed to refreshWindowAXProperties, in call order.
-    var refreshCalls: [UInt32] = []
+    var refreshCalls: [UInt32] {
+        get { lock.withLock { _refreshCalls } }
+        set { lock.withLock { _refreshCalls = newValue } }
+    }
 
     init(state: WindowManagerState = WindowManagerState()) {
-        self.state = state
+        self._state = state
     }
 
     func getState() async -> WindowManagerState {
-        return state
+        return lock.withLock { _state }
     }
 
     func refreshWindowAXProperties(_ windowID: UInt32) async -> WindowState? {
-        refreshCalls.append(windowID)
-        if let fresh = refreshStates[String(windowID)] {
-            // Mirror StateManager: the refresh writes back to the cache.
-            state.windows[String(windowID)] = fresh
-            return fresh
+        return lock.withLock {
+            _refreshCalls.append(windowID)
+            if let fresh = _refreshStates[String(windowID)] {
+                // Mirror StateManager: the refresh writes back to the cache.
+                _state.windows[String(windowID)] = fresh
+                return fresh
+            }
+            return _state.windows[String(windowID)]
         }
-        return state.windows[String(windowID)]
     }
 }
 
@@ -90,7 +106,7 @@ final class StateProviderTests: XCTestCase {
 
         // Wire up a reconciler with the mock
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
 
         // Trigger window creation
         await reconciler._test_triggerWindowCreated(windowID: 500, pid: 1)
@@ -138,7 +154,7 @@ final class StateProviderTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
 
         await reconciler._test_triggerWindowCreated(windowID: 600, pid: 2)
 
@@ -189,7 +205,7 @@ final class StateProviderTests: XCTestCase {
 
         // Configure a locked app rule: Terminal -> right cell
         let reconciler = GridReconciler()
-        reconciler._test_setup(
+        await reconciler._test_setup(
             stateProvider: mock,
             gridState: gridState,
             lockedRules: [GridAppRule(app: "Terminal", preferredCell: "right", float: false, locked: true)]
@@ -244,11 +260,11 @@ final class StateProviderTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
 
         // Creation classifies floating (stale) -> tracked in the grace map.
         await reconciler._test_triggerWindowCreated(windowID: 11277, pid: 7)
-        let graceCountAfterCreate = reconciler._test_notStandardGraceCount
+        let graceCountAfterCreate = await reconciler._test_notStandardGraceCount
         XCTAssertEqual(graceCountAfterCreate, 1, "Window should be grace-tracked after floating bail")
 
         // Run the grace sweep: it must re-query AX (fresh -> standard) and tile.
@@ -256,7 +272,7 @@ final class StateProviderTests: XCTestCase {
 
         XCTAssertTrue(mock.refreshCalls.contains(11277), "Sweep must re-query the window's AX props")
 
-        let graceCountAfterSweep = reconciler._test_notStandardGraceCount
+        let graceCountAfterSweep = await reconciler._test_notStandardGraceCount
         XCTAssertEqual(graceCountAfterSweep, 0, "Re-classified-standard window must leave the grace map")
 
         let leftWindows = await gridState.getCellWindows(spaceID: "100", cellID: "left")

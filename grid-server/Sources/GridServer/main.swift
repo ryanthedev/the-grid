@@ -169,7 +169,7 @@ struct GridServerCommand: ParsableCommand {
                 jlog("state.init")
 
                 // Wire reconciler after StateManager is ready
-                gridReconciler.setup(
+                await gridReconciler.setup(
                     gridState: gridState,
                     gridConfig: gridConfig,
                     stateProvider: StateManager.shared,
@@ -182,7 +182,7 @@ struct GridServerCommand: ParsableCommand {
                     stateProvider: StateManager.shared,
                     connectionID: connectionID
                 )
-                gridReconciler.setValidator(stateValidator)
+                await gridReconciler.setValidator(stateValidator)
 
                 // onReload was declared but never assigned, so a saved config
                 // changed values without the grid acting on them.

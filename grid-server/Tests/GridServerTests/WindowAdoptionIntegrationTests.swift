@@ -48,7 +48,7 @@ final class WindowAdoptionIntegrationTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
         reconciler._test_setPendingLaunchTarget(
             PendingLaunchTarget(spaceID: "100", cellID: "left",
                                 createdAt: CFAbsoluteTimeGetCurrent(), bundleID: nil, pid: 9)
@@ -86,7 +86,7 @@ final class WindowAdoptionIntegrationTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
         // Target armed for a DIFFERENT bundle id, pid still unknown.
         reconciler._test_setPendingLaunchTarget(
             PendingLaunchTarget(spaceID: "100", cellID: "left",
@@ -120,7 +120,7 @@ final class WindowAdoptionIntegrationTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
         reconciler._test_setPendingLaunchTarget(
             PendingLaunchTarget(spaceID: "100", cellID: "left",
                                 createdAt: CFAbsoluteTimeGetCurrent(),
@@ -158,7 +158,7 @@ final class WindowAdoptionIntegrationTests: XCTestCase {
 
         let mockWC = MockWindowController()
         let reconciler = GridReconciler()
-        reconciler._test_setup(
+        await reconciler._test_setup(
             stateProvider: mock,
             gridState: gridState,
             lockedRules: [GridAppRule(app: "Terminal", preferredCell: "right", float: false, locked: true)]
@@ -198,7 +198,7 @@ final class WindowAdoptionIntegrationTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
         reconciler._test_setPendingLaunchTarget(
             PendingLaunchTarget(spaceID: "100", cellID: "left",
                                 createdAt: CFAbsoluteTimeGetCurrent(), bundleID: nil, pid: 11)
@@ -233,9 +233,9 @@ final class WindowAdoptionIntegrationTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
         // The window is genuinely present over AX; adoption is gated on that.
-        reconciler._test_setAXWindowIDs { pid in pid == 21 ? [1000] : [] }
+        await reconciler._test_setAXWindowIDs { pid in pid == 21 ? [1000] : [] }
 
         // Precondition: window is NOT tracked.
         let before = await gridState.findSpaceContaining(windowID: 1000)
@@ -267,11 +267,12 @@ final class WindowAdoptionIntegrationTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
 
         // Create: classifies not_standard, records grace, does not tile.
         await reconciler._test_triggerWindowCreated(windowID: 1100, pid: 31)
-        XCTAssertEqual(reconciler._test_notStandardGraceCount, 1, "tracked for grace re-eval")
+        let graceCount1 = await reconciler._test_notStandardGraceCount
+        XCTAssertEqual(graceCount1, 1, "tracked for grace re-eval")
         let untiled = await gridState.findSpaceContaining(windowID: 1100)
         XCTAssertNil(untiled, "not tiled at creation")
 
@@ -282,7 +283,8 @@ final class WindowAdoptionIntegrationTests: XCTestCase {
 
         let tiled = await gridState.findSpaceContaining(windowID: 1100)
         XCTAssertEqual(tiled, "100", "slow-button window tiles on grace re-eval (#41)")
-        XCTAssertEqual(reconciler._test_notStandardGraceCount, 0, "grace entry cleared after success")
+        let graceCount2 = await reconciler._test_notStandardGraceCount
+        XCTAssertEqual(graceCount2, 0, "grace entry cleared after success")
     }
 
     // appRules `tile: true` added while the app is open: the config reload
@@ -304,8 +306,8 @@ final class WindowAdoptionIntegrationTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
-        reconciler._test_setAXWindowIDs { pid in pid == 41 ? [1200] : [] }
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setAXWindowIDs { pid in pid == 41 ? [1200] : [] }
 
         await reconciler._test_adoptUntrackedTileables()
         let floating = await gridState.findSpaceContaining(windowID: 1200)

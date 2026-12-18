@@ -39,9 +39,9 @@ final class FloatOverrideTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
         let wid = window.id
-        reconciler._test_setAXWindowIDs { pid in pid == window.pid ? [wid] : [] }
+        await reconciler._test_setAXWindowIDs { pid in pid == window.pid ? [wid] : [] }
         return (reconciler, gridState, mock)
     }
 

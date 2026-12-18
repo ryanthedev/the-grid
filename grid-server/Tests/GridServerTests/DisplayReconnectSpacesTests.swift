@@ -41,7 +41,7 @@ final class DisplayReconnectSpacesTests: XCTestCase {
         let mock = MockStateProvider(state: wmState)
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
         await reconciler._test_handle(.displayConnected(displayUUID: "ext"))
 
         let migrated = await gridState.getCurrentLayout(spaceID: "612")

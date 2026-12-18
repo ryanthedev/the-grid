@@ -1,11 +1,11 @@
 import XCTest
 @testable import GridServer
 
-/// GridReconciler is a plain class whose `handle()` runs on the global pool:
-/// EventRouter awaits each handler, and the actor lets the next route() start
-/// meanwhile, so events for the same reconciler run in parallel. These tests
-/// drive that parallelism; run them under `swift test --sanitize=thread` to see
-/// a data race (they pass without TSan either way).
+/// GridReconciler is an actor whose synchronous entry points guard shared state
+/// via an internal lock. EventRouter awaits each handler while letting the next
+/// route() start, so events, sweeps, and commands arrive concurrently from
+/// multiple tasks. These tests drive that parallelism; run them under
+/// `swift test --sanitize=thread` to verify 0 data races.
 final class ReconcilerConcurrencyTests: XCTestCase {
 
     private func makeReconciler() async -> (GridReconciler, MockStateProvider) {
@@ -25,8 +25,8 @@ final class ReconcilerConcurrencyTests: XCTestCase {
         await gridState._test_assignWindow(spaceID: "1", cellID: "main", windowID: 100)
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
-        reconciler._test_setAXWindowIDs { _ in [100] }
+        await reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
+        await reconciler._test_setAXWindowIDs { _ in [100] }
         return (reconciler, stateProvider)
     }
 
@@ -65,5 +65,159 @@ final class ReconcilerConcurrencyTests: XCTestCase {
             XCTAssertFalse(reconciler._test_isWindowFenced(UInt32(100 + i)), "every acquire was released")
         }
         withExtendedLifetime(provider) {}
+    }
+
+    // Stress the production SIGABRT scenario: parallel handleWindowDestroyed,
+    // rejectedWindowSweep, and handleWindowMoved mutating axAbsentStreak,
+    // axAbsentRetryAt, subroleRequeryAttempts, lastAXAbsentSkipped, and
+    // membershipSweepTask concurrently, alongside synchronous SyncState calls.
+    func test_parallel_destroy_rejected_sweep_and_move_is_race_free() async {
+        var wmState = WindowManagerState()
+        wmState.metadata.activeSpaceID = 1
+        wmState.spaces["1"] = SpaceState(id: 1, uuid: "u1", type: "user", displayUUID: "d1")
+        var display = DisplayState(uuid: "d1", currentSpaceID: 1, spaces: [1])
+        display.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        wmState.displays = [display]
+
+        let windowIDs: [UInt32] = Array(200..<220)
+        for (idx, wid) in windowIDs.enumerated() {
+            var win = WindowState(id: wid)
+            win.pid = pid_t(1000 + (idx % 4))
+            win.appName = "StressApp"
+            win.role = "AXWindow"
+            // Mix standard and stale-subrole windows so both candidates and
+            // staleSubrole branches execute inside rejectedWindowSweep().
+            win.subrole = (idx % 3 == 0) ? "AXUnknown" : "AXStandardWindow"
+            win.hasCloseButton = true
+            win.hasFullscreenButton = true
+            win.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+            win.spaces = [1]
+            wmState.windows[String(wid)] = win
+            wmState.applications[String(win.pid)] = ApplicationState._test_make(
+                pid: win.pid, name: "StressApp"
+            )
+        }
+
+        let stateProvider = MockStateProvider(state: wmState)
+        let gridState = GridState()
+        await gridState._test_setLayout(spaceID: "1", layoutID: "test")
+        await gridState._test_setCells(spaceID: "1", cellIDs: ["main"])
+        for wid in windowIDs {
+            await gridState.rejectWindow(wid)
+        }
+
+        let reconciler = GridReconciler()
+        await reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
+        // Return empty for even pids (drives axAbsentStreak / axAbsentRetryAt /
+        // lastAXAbsentSkipped writes) and live ids for odd pids (drives unreject
+        // + subroleRequeryAttempts paths).
+        await reconciler._test_setAXWindowIDs { pid in
+            if pid % 2 == 0 {
+                return []
+            }
+            return Set(windowIDs)
+        }
+
+        await withTaskGroup(of: Void.self) { group in
+            // Concurrent rejectedWindowSweep calls
+            for _ in 0..<20 {
+                group.addTask {
+                    await reconciler._test_rejectedWindowSweep()
+                }
+            }
+            // Concurrent windowDestroyed events on the same window IDs
+            for i in 0..<40 {
+                group.addTask {
+                    let wid = windowIDs[i % windowIDs.count]
+                    await reconciler._test_handle(.windowDestroyed(windowID: wid))
+                }
+            }
+            // Concurrent windowMoved events (re-triggers unreject + AX lookup)
+            for i in 0..<40 {
+                group.addTask {
+                    let wid = windowIDs[i % windowIDs.count]
+                    let frame = CGRect(x: Double(i), y: 0, width: 800, height: 600)
+                    await reconciler._test_handle(.windowMoved(windowID: wid, frame: frame))
+                }
+            }
+            // Concurrent synchronous entry points
+            for i in 0..<20 {
+                group.addTask {
+                    let wid = windowIDs[i % windowIDs.count]
+                    reconciler.noteCrossSpaceMove(wid)
+                    let token = reconciler.beginAction(label: "stress.\(i)")
+                    reconciler.endAction(token, syncBorders: false)
+                }
+            }
+        }
+
+        XCTAssertEqual(reconciler._test_suppressionDepth, 0, "all stress actions balanced")
+        withExtendedLifetime((stateProvider, gridState)) {}
+    }
+
+    // Verify all three AX oracle call sites (rejectedWindowSweep,
+    // adoptUntrackedTileables, handleWindowMoved) run on the dedicated utility
+    // DispatchQueue rather than blocking the Swift cooperative thread pool.
+    func test_ax_oracle_lookup_runs_off_cooperative_pool() async {
+        var wmState = WindowManagerState()
+        wmState.metadata.activeSpaceID = 1
+        wmState.spaces["1"] = SpaceState(id: 1, uuid: "u1", type: "user", displayUUID: "d1")
+        var display = DisplayState(uuid: "d1", currentSpaceID: 1, spaces: [1])
+        display.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        wmState.displays = [display]
+
+        var win = WindowState(id: 300)
+        win.pid = 777
+        win.appName = "OracleApp"
+        win.role = "AXWindow"
+        win.subrole = "AXStandardWindow"
+        win.hasCloseButton = true
+        win.hasFullscreenButton = true
+        win.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+        win.spaces = [1]
+        wmState.windows["300"] = win
+        wmState.applications["777"] = ApplicationState._test_make(pid: 777, name: "OracleApp")
+
+        let stateProvider = MockStateProvider(state: wmState)
+        let gridState = GridState()
+        await gridState._test_setLayout(spaceID: "1", layoutID: "test")
+        await gridState._test_setCells(spaceID: "1", cellIDs: ["main"])
+
+        let reconciler = GridReconciler()
+        await reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
+
+        final class LockedLabels: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func append(_ value: String) { lock.withLock { items.append(value) } }
+            func snapshot() -> [String] { lock.withLock { items } }
+        }
+        let observed = LockedLabels()
+        await reconciler._test_setAXWindowIDs { _ in
+            let label = String(cString: __dispatch_queue_get_label(nil))
+            observed.append(label)
+            return []
+        }
+
+        // 1. adoptUntrackedTileables
+        await reconciler._test_adoptUntrackedTileables()
+        // 2. rejectedWindowSweep (window 300 is now rejected after step 1)
+        await reconciler._test_rejectedWindowSweep()
+        // 3. handleWindowMoved (window 300 is still rejected)
+        await reconciler._test_handleWindowMovedUnreject(
+            windowID: 300,
+            frame: CGRect(x: 0, y: 0, width: 800, height: 600)
+        )
+
+        let labels = observed.snapshot()
+        XCTAssertEqual(labels.count, 3, "all three AX oracle paths should have executed")
+        for label in labels {
+            XCTAssertEqual(
+                label,
+                "com.thegrid.reconciler.ax",
+                "AXWindowOracle lookup must run on the dedicated utility DispatchQueue, not the cooperative pool"
+            )
+        }
+        withExtendedLifetime((stateProvider, gridState)) {}
     }
 }

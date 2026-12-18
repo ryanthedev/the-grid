@@ -73,19 +73,22 @@ final class ReconcilerActionTokenTests: XCTestCase {
     func test_DW_1_6_create_destroy_queued_while_suppressed() async {
         let reconciler = GridReconciler()
         let token = reconciler.beginAction(label: "suppressing")
-        XCTAssertEqual(reconciler._test_suppressedQueueCount, 0)
+        let initialQueueCount = await reconciler._test_suppressedQueueCount
+        XCTAssertEqual(initialQueueCount, 0)
 
         await reconciler._test_handle(.windowCreated(windowID: 700, pid: 0))
         await reconciler._test_handle(.windowDestroyed(windowID: 701))
 
-        XCTAssertEqual(reconciler._test_suppressedQueueCount, 2,
+        let queuedCount = await reconciler._test_suppressedQueueCount
+        XCTAssertEqual(queuedCount, 2,
             "create + destroy queued during suppression instead of being dropped")
 
         // Ending the session drains the queue (replay runs in a detached Task).
         reconciler.endAction(token, syncBorders: false)
         // Give the detached replay task a moment to drain.
         try? await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertEqual(reconciler._test_suppressedQueueCount, 0,
+        let drainedCount = await reconciler._test_suppressedQueueCount
+        XCTAssertEqual(drainedCount, 0,
             "queue drained on return to depth 0")
     }
 }

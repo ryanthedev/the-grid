@@ -87,14 +87,14 @@ final class SpaceMigrationBehaviorTests: XCTestCase {
     func test_DW_2_5_wake_while_locked_defers_validator_resume() async throws {
         let gridState = GridState()
         let reconciler = GridReconciler()
-        reconciler.setup(
+        await reconciler.setup(
             gridState: gridState,
             gridConfig: GridConfig(),
             stateProvider: StateManager.shared,
             borderRenderer: SimpleBorderManager(connectionID: 0)
         )
         let validator = makeValidator(gridState)
-        reconciler.setValidator(validator)
+        await reconciler.setValidator(validator)
         let stubApply = StubGridApply()
         reconciler.setApply(stubApply)
 
@@ -113,14 +113,14 @@ final class SpaceMigrationBehaviorTests: XCTestCase {
     func test_DW_2_5_wake_while_unlocked_resumes_validator() async throws {
         let gridState = GridState()
         let reconciler = GridReconciler()
-        reconciler.setup(
+        await reconciler.setup(
             gridState: gridState,
             gridConfig: GridConfig(),
             stateProvider: StateManager.shared,
             borderRenderer: SimpleBorderManager(connectionID: 0)
         )
         let validator = makeValidator(gridState)
-        reconciler.setValidator(validator)
+        await reconciler.setValidator(validator)
         reconciler.setApply(StubGridApply())
 
         // Simulate: locked then unlocked (e.g. clamshell sleep, user unlocked),
@@ -214,7 +214,7 @@ final class SpaceMigrationBehaviorTests: XCTestCase {
         let reconciler = GridReconciler()
         // wmState has NO display-ext space (already disconnected at SLS level).
         let provider = MockStateProvider(state: WindowManagerState())
-        reconciler._test_setup(
+        await reconciler._test_setup(
             stateProvider: provider,
             gridState: gridState,
             borderRenderer: MockBorderRenderer()
@@ -234,7 +234,7 @@ final class SpaceMigrationBehaviorTests: XCTestCase {
         let gridState = GridState()
         let gridConfig = GridConfig()
         let reconciler = GridReconciler()
-        reconciler.setup(
+        await reconciler.setup(
             gridState: gridState,
             gridConfig: gridConfig,
             stateProvider: StateManager.shared,
@@ -270,7 +270,7 @@ final class SpaceMigrationBehaviorTests: XCTestCase {
         // GridConfig is held weakly by the reconciler; retain it in the test.
         let gridConfig = GridConfig()
         let reconciler = GridReconciler()
-        reconciler._test_setup(
+        await reconciler._test_setup(
             stateProvider: MockStateProvider(state: WindowManagerState()),
             gridState: gridState,
             gridConfig: gridConfig,

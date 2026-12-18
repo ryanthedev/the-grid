@@ -77,7 +77,7 @@ final class FocusOwnershipIntegrationTests: XCTestCase {
         let reconciler = GridReconciler()
         let gridState = GridState()
         let mockState = MockStateProvider()
-        reconciler._test_setup(stateProvider: mockState, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mockState, gridState: gridState)
 
         var depthDuringAction = -1
         await reconciler.executeAction(label: "window.move") {
@@ -156,7 +156,7 @@ final class FocusOwnershipIntegrationTests: XCTestCase {
         let mockState = MockStateProvider(state: wmState)
 
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mockState, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mockState, gridState: gridState)
 
         // Pre-check: window is assigned on space 200.
         let before = await gridState.getCellWindows(spaceID: "200", cellID: "c")

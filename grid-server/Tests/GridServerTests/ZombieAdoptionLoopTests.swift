@@ -70,7 +70,7 @@ final class ZombieAdoptionLoopTests: XCTestCase {
         await gridState._test_setCells(spaceID: "100", cellIDs: ["left", "right"])
         let mock = MockStateProvider(state: wmState)
         let reconciler = GridReconciler()
-        reconciler._test_setup(stateProvider: mock, gridState: gridState)
+        await reconciler._test_setup(stateProvider: mock, gridState: gridState)
         return (reconciler, gridState, mock)
     }
 
@@ -79,7 +79,7 @@ final class ZombieAdoptionLoopTests: XCTestCase {
     func testGhostWindowIsNotAdoptedWhenAppExposesNoAXWindows() async {
         let (reconciler, gridState, mock) = await wire(ghostState())
         withExtendedLifetime(mock) {}
-        reconciler._test_setAXWindowIDs { _ in [] }   // alive, zero AX windows
+        await reconciler._test_setAXWindowIDs { _ in [] }   // alive, zero AX windows
 
         await reconciler._test_adoptUntrackedTileables()
 
@@ -92,7 +92,7 @@ final class ZombieAdoptionLoopTests: XCTestCase {
     func testUnreachableAppAdoptsNothingRatherThanGuessing() async {
         let (reconciler, gridState, mock) = await wire(ghostState())
         withExtendedLifetime(mock) {}
-        reconciler._test_setAXWindowIDs { _ in nil }  // busy/unreachable
+        await reconciler._test_setAXWindowIDs { _ in nil }  // busy/unreachable
 
         await reconciler._test_adoptUntrackedTileables()
 
@@ -105,7 +105,7 @@ final class ZombieAdoptionLoopTests: XCTestCase {
     func testLiveWindowIsStillAdopted() async {
         let (reconciler, gridState, mock) = await wire(ghostState())
         withExtendedLifetime(mock) {}
-        reconciler._test_setAXWindowIDs { pid in pid == 39899 ? [1130] : [] }
+        await reconciler._test_setAXWindowIDs { pid in pid == 39899 ? [1130] : [] }
 
         await reconciler._test_adoptUntrackedTileables()
 
@@ -120,7 +120,7 @@ final class ZombieAdoptionLoopTests: XCTestCase {
         let (reconciler, gridState, mock) = await wire(ghostState())
         withExtendedLifetime(mock) {}
         await gridState.rejectWindow(1130)
-        reconciler._test_setAXWindowIDs { _ in [] }   // alive, zero AX windows
+        await reconciler._test_setAXWindowIDs { _ in [] }   // alive, zero AX windows
 
         await reconciler._test_rejectedWindowSweep()
 
@@ -136,7 +136,7 @@ final class ZombieAdoptionLoopTests: XCTestCase {
         let (reconciler, gridState, mock) = await wire(ghostState())
         withExtendedLifetime(mock) {}
         await gridState.rejectWindow(1130)
-        reconciler._test_setAXWindowIDs { pid in pid == 39899 ? [1130] : [] }
+        await reconciler._test_setAXWindowIDs { pid in pid == 39899 ? [1130] : [] }
 
         await reconciler._test_rejectedWindowSweep()
 
@@ -151,7 +151,7 @@ final class ZombieAdoptionLoopTests: XCTestCase {
         let (reconciler, gridState, mock) = await wire(ghostState())
         withExtendedLifetime(mock) {}
         await gridState.rejectWindow(1130)
-        reconciler._test_setAXWindowIDs { _ in [] }
+        await reconciler._test_setAXWindowIDs { _ in [] }
 
         await reconciler._test_handleWindowMovedUnreject(
             windowID: 1130,
@@ -169,7 +169,7 @@ final class ZombieAdoptionLoopTests: XCTestCase {
         let (reconciler, gridState, mock) = await wire(ghostState())
         withExtendedLifetime(mock) {}
         let queries = LockedValue(0)
-        reconciler._test_setAXWindowIDs { _ in queries.value += 1; return [] }
+        await reconciler._test_setAXWindowIDs { _ in queries.value += 1; return [] }
 
         await reconciler._test_adoptUntrackedTileables()
         let afterFirst = queries.value
@@ -190,7 +190,7 @@ final class ZombieAdoptionLoopTests: XCTestCase {
         withExtendedLifetime(mock) {}
         await gridState.rejectWindow(1130)
         let queries = LockedValue(0)
-        reconciler._test_setAXWindowIDs { _ in queries.value += 1; return [] }
+        await reconciler._test_setAXWindowIDs { _ in queries.value += 1; return [] }
 
         for _ in 0..<20 { await reconciler._test_rejectedWindowSweep() }
 
@@ -206,7 +206,7 @@ final class ZombieAdoptionLoopTests: XCTestCase {
         withExtendedLifetime(mock) {}
         await gridState.rejectWindow(1130)
         let present = LockedValue(false)
-        reconciler._test_setAXWindowIDs { _ in present.value ? [1130] : [] }
+        await reconciler._test_setAXWindowIDs { _ in present.value ? [1130] : [] }
 
         for _ in 0..<3 { await reconciler._test_rejectedWindowSweep() }
         present.value = true
@@ -254,17 +254,20 @@ final class ZombieAdoptionLoopTests: XCTestCase {
         wmState.windows["1130"]?.isModal = true
         let (reconciler, gridState, mock) = await wire(wmState)
         defer { withExtendedLifetime((gridState, mock)) {} }
-        reconciler._test_setAXWindowIDs { pid in pid == 39899 ? [1130] : [] }
+        await reconciler._test_setAXWindowIDs { pid in pid == 39899 ? [1130] : [] }
 
         await reconciler._test_adoptUntrackedTileables()
-        XCTAssertEqual(reconciler._test_notStandardGraceCount, 1, "precondition: grace started")
+        let graceStarted = await reconciler._test_notStandardGraceCount
+        XCTAssertEqual(graceStarted, 1, "precondition: grace started")
 
         try await Task.sleep(for: .milliseconds(3200))
         await reconciler._test_notStandardGraceSweep()
-        XCTAssertEqual(reconciler._test_notStandardGraceCount, 0, "precondition: grace expired")
+        let graceExpired = await reconciler._test_notStandardGraceCount
+        XCTAssertEqual(graceExpired, 0, "precondition: grace expired")
 
         await reconciler._test_adoptUntrackedTileables()
-        XCTAssertEqual(reconciler._test_notStandardGraceCount, 0,
+        let graceAfterReAdopt = await reconciler._test_notStandardGraceCount
+        XCTAssertEqual(graceAfterReAdopt, 0,
             "an expired floating window must not restart the grace on every action")
 
         // It later becomes a normal window (e.g. the app is unhidden or a
@@ -280,7 +283,7 @@ final class ZombieAdoptionLoopTests: XCTestCase {
     func testAdoptedWindowIsPlacedInItsCell() async {
         let (reconciler, gridState, mock) = await wire(ghostState())
         defer { withExtendedLifetime((gridState, mock)) {} }
-        reconciler._test_setAXWindowIDs { pid in pid == 39899 ? [1130] : [] }
+        await reconciler._test_setAXWindowIDs { pid in pid == 39899 ? [1130] : [] }
         let gridApply = GridApply()
         var placed: [String] = []
         gridApply._test_applyCellLayoutHook = { spaceID, cellID in placed.append("\(spaceID)/\(cellID)") }
@@ -303,7 +306,7 @@ final class ZombieAdoptionLoopTests: XCTestCase {
         wmState.spaces["200"] = SpaceState(id: 200, uuid: "v", type: "user", displayUUID: "display-2")
         let (reconciler, gridState, mock) = await wire(wmState)
         defer { withExtendedLifetime((gridState, mock)) {} }
-        reconciler._test_setAXWindowIDs { pid in pid == 39899 ? [1130] : [] }
+        await reconciler._test_setAXWindowIDs { pid in pid == 39899 ? [1130] : [] }
 
         await reconciler._test_adoptUntrackedTileables()
 

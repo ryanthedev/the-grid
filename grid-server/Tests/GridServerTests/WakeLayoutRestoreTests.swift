@@ -137,7 +137,7 @@ final class WakeLayoutRestoreTests: XCTestCase {
         let borderManager = SimpleBorderManager(connectionID: 0)
 
         let reconciler = GridReconciler()
-        reconciler.setup(
+        await reconciler.setup(
             gridState: gridState,
             gridConfig: gridConfig,
             stateProvider: StateManager.shared,
@@ -149,7 +149,7 @@ final class WakeLayoutRestoreTests: XCTestCase {
             stateProvider: StateManager.shared,
             connectionID: 0
         )
-        reconciler.setValidator(validator)
+        await reconciler.setValidator(validator)
 
         let stubApply = StubGridApply()
         stubApply.validatorForOrdering = validator
