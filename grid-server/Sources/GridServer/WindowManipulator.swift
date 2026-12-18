@@ -579,16 +579,39 @@ return true
         return psn
     }
 
+    /// Result of checking whether a window exists in WindowServer and who owns it.
+    enum WindowLiveness: Equatable {
+        case live
+        case ownerMismatch(actualPID: pid_t)
+        case notFound
+    }
+
+    /// Check whether `windowID` currently exists in WindowServer and whether its
+    /// WindowServer owner PID matches `expectedPID`. Distinguishes truly absent
+    /// (closed/stale) windows from live windows hosted by an XPC/helper PID.
+    static func checkLiveWindow(
+        windowID: UInt32,
+        expectedPID: pid_t,
+        windowInfoLookup: (UInt32) -> [[String: Any]]? = { wid in
+            CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]]
+        }
+    ) -> WindowLiveness {
+        guard windowID != 0, expectedPID > 0 else { return .notFound }
+        guard let infoList = windowInfoLookup(windowID),
+              let info = infoList.first,
+              let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else {
+            return .notFound
+        }
+        if ownerPID != expectedPID {
+            return .ownerMismatch(actualPID: ownerPID)
+        }
+        return .live
+    }
+
     /// Verify that `windowID` currently exists in WindowServer and belongs to `expectedPID`.
     /// Prevents passing a closed or recycled window ID to `_SLPSSetFrontProcessWithOptions`.
     static func isLiveWindow(windowID: UInt32, expectedPID: pid_t) -> Bool {
-        guard windowID != 0, expectedPID > 0 else { return false }
-        guard let infoList = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
-              let info = infoList.first,
-              let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else {
-            return false
-        }
-        return ownerPID == expectedPID
+        checkLiveWindow(windowID: windowID, expectedPID: expectedPID) == .live
     }
 
     /// Synthesize key window events using yabai's byte pattern
@@ -624,20 +647,35 @@ return true
     /// Focus window with yabai-style raise (handles same-app windows properly)
     /// Uses: _SLPSSetFrontProcessWithOptions + event synthesis + AXRaise
     private func focusWindowWithRaise(pid: pid_t, windowID: UInt32) -> Bool {
-        // 0. Reject invalid PID / null window ID and stale windows before any SLPS call.
+        // 0. Reject invalid PID / null window ID before any SLPS call.
         guard pid > 0, windowID != 0 else {
             JSONLogger.shared.log("warn.focus", data: ["reason": "invalid_target", "pid": pid, "wid": windowID])
             return false
         }
-        guard Self.isLiveWindow(windowID: windowID, expectedPID: pid) else {
-            JSONLogger.shared.log("warn.focus", data: ["reason": "stale_window", "pid": pid, "wid": windowID])
-            return false
-        }
 
-        // 1. Get and validate PSN from PID (must be pid > 0, noErr, non-zero PSN)
+        // 1. Get and validate PSN from PID first (must be pid > 0, noErr, non-zero PSN)
         guard let psn = Self.resolveValidPSN(pid: pid) else {
             JSONLogger.shared.log("warn.focus", data: ["reason": "psn_fail", "pid": pid])
             return focusWindowFallback(pid: pid, windowID: windowID)
+        }
+
+        // 2. Verify window liveness before passing windowID to _SLPSSetFrontProcessWithOptions.
+        // If the window is live under a different owner PID (e.g. XPC/helper-hosted window),
+        // fall back to NSRunningApplication + AX rather than silently failing.
+        switch Self.checkLiveWindow(windowID: windowID, expectedPID: pid) {
+        case .live:
+            break
+        case .ownerMismatch(let actualPID):
+            JSONLogger.shared.log("warn.focus", data: [
+                "reason": "owner_pid_mismatch",
+                "pid": pid,
+                "owner_pid": actualPID,
+                "wid": windowID,
+            ])
+            return focusWindowFallback(pid: pid, windowID: windowID)
+        case .notFound:
+            JSONLogger.shared.log("warn.focus", data: ["reason": "stale_window", "pid": pid, "wid": windowID])
+            return false
         }
 
         // 2. Set front process with window context.

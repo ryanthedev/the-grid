@@ -24,17 +24,29 @@ final class InstanceLockAndFocusGuardTests: XCTestCase {
     func testInstanceLockAcquiresAndWritesCurrentPID() throws {
         let sockA = tempDir.appendingPathComponent("a.sock").path
         let sockB = tempDir.appendingPathComponent("b.sock").path
-        let lockPathA = InstanceLock.lockPath(forSocketPath: sockA, stateDir: tempDir.path)
-        let lockPathB = InstanceLock.lockPath(forSocketPath: sockB, stateDir: tempDir.path)
+        let lockPathA = InstanceLock.lockPath(forSocketPath: sockA)
+        let lockPathB = InstanceLock.lockPath(forSocketPath: sockB)
         XCTAssertNotEqual(lockPathA, lockPathB, "distinct socket paths must map to distinct lockfiles")
+        XCTAssertTrue(lockPathA.hasSuffix("/a.sock.lock"), "expected <realpath(dir)>/<basename>.lock, got \(lockPathA)")
 
-        let result = InstanceLock.acquire(forSocketPath: sockA, stateDir: tempDir.path)
+        // Symlinked parent directory must map to the exact same lockfile even
+        // when the socket file does not exist.
+        let symlinkParent = tempDir.appendingPathComponent("link-dir")
+        let realParent = tempDir.appendingPathComponent("real-dir")
+        try FileManager.default.createDirectory(at: realParent, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symlinkParent, withDestinationURL: realParent)
+        let viaReal = InstanceLock.lockPath(forSocketPath: realParent.appendingPathComponent("grid.sock").path)
+        let viaLink = InstanceLock.lockPath(forSocketPath: symlinkParent.appendingPathComponent("grid.sock").path)
+        XCTAssertEqual(viaReal, viaLink, "symlinked parent dir must canonicalize to the same lockfile")
+
+        let result = InstanceLock.acquire(forSocketPath: sockA)
         guard case .acquired(let lock) = result else {
             return XCTFail("Expected .acquired, got \(result)")
         }
         defer { lock.release() }
 
         XCTAssertTrue(lock.isHeld)
+        XCTAssertEqual(lock.path, lockPathA)
         let contents = try String(contentsOfFile: lock.path, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         XCTAssertEqual(contents, "\(getpid())")
@@ -139,5 +151,29 @@ final class InstanceLockAndFocusGuardTests: XCTestCase {
             }
         }
         XCTAssertEqual(postZeroPSNErr, .illegalArgument)
+    }
+
+    func testCheckLiveWindowDistinguishesLiveOwnerMismatchAndNotFound() {
+        let ownerKey = kCGWindowOwnerPID as String
+
+        let liveResult = WindowManipulator.checkLiveWindow(windowID: 100, expectedPID: 500) { _ in
+            [[ownerKey: NSNumber(value: 500)]]
+        }
+        XCTAssertEqual(liveResult, .live)
+
+        let mismatchResult = WindowManipulator.checkLiveWindow(windowID: 100, expectedPID: 500) { _ in
+            [[ownerKey: NSNumber(value: 777)]]
+        }
+        XCTAssertEqual(mismatchResult, .ownerMismatch(actualPID: 777))
+
+        let emptyResult = WindowManipulator.checkLiveWindow(windowID: 100, expectedPID: 500) { _ in
+            []
+        }
+        XCTAssertEqual(emptyResult, .notFound)
+
+        let invalidArgsResult = WindowManipulator.checkLiveWindow(windowID: 0, expectedPID: 500) { _ in
+            [[ownerKey: NSNumber(value: 500)]]
+        }
+        XCTAssertEqual(invalidArgsResult, .notFound)
     }
 }

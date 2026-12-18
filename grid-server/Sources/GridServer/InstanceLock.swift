@@ -1,17 +1,17 @@
 import Foundation
 import Darwin
 
-// Disambiguate C function `flock(2)` from `struct flock` in Darwin.
-@_silgen_name("flock")
-private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
-
 /// Single-instance non-blocking POSIX flock() guard for GridServer.
 ///
-/// Acquires an exclusive non-blocking flock on a lockfile derived from the
-/// socket path (so custom `--socket-path` runs and tests never collide with
-/// the live server). Writes the current PID while holding the lock and keeps
-/// the file descriptor open for the lifetime of the process; the kernel
-/// automatically releases the flock on process exit, even on SIGKILL or crash.
+/// Acquires an exclusive non-blocking flock on a lockfile derived directly from
+/// the canonicalized socket parent directory and socket basename (e.g.
+/// `<realpath(dirname(socketPath))>/<basename(socketPath)>.lock`), so two
+/// processes targeting the same socket always lock the same file regardless of
+/// `XDG_STATE_HOME` or whether the socket file currently exists, while custom
+/// `--socket-path` runs and tests never collide with the live server. Writes
+/// the current PID while holding the lock and keeps the file descriptor open
+/// for the lifetime of the process; the kernel automatically releases the flock
+/// on process exit, even on SIGKILL or crash.
 final class InstanceLock {
 
     enum AcquireResult {
@@ -50,27 +50,22 @@ final class InstanceLock {
         fd = -1
     }
 
-    /// Derive a deterministic lockfile path for a given Unix socket path.
-    /// Normalizes symlinks (e.g. `/tmp` -> `/private/tmp`) and hashes with
-    /// deterministic FNV-1a 64-bit so distinct `--socket-path` values never collide.
-    static func lockPath(
-        forSocketPath socketPath: String,
-        stateDir: String = XDG.stateHome + "/thegrid"
-    ) -> String {
-        let normalized = URL(fileURLWithPath: socketPath)
-            .resolvingSymlinksInPath()
-            .standardizedFileURL
-            .path
-        let hashHex = fnv1a64Hex(normalized)
-        return (stateDir as NSString).appendingPathComponent("grid-server-\(hashHex).lock")
+    /// Derive a deterministic lockfile path directly from the canonicalized
+    /// parent directory and socket basename:
+    /// `<realpath(dirname(socketPath))>/<basename(socketPath)>.lock`.
+    /// Never resolves symlinks on the socket entry itself and does not depend
+    /// on `XDG_STATE_HOME`, so two processes targeting the same socket always
+    /// hit the exact same lockfile regardless of environment or socket existence.
+    static func lockPath(forSocketPath socketPath: String) -> String {
+        let standardized = URL(fileURLWithPath: socketPath).standardizedFileURL
+        let parentDir = canonicalizeDirectory(standardized.deletingLastPathComponent().path)
+        let basename = standardized.lastPathComponent
+        return (parentDir as NSString).appendingPathComponent("\(basename).lock")
     }
 
     /// Acquire the single-instance lock for `socketPath`.
-    static func acquire(
-        forSocketPath socketPath: String,
-        stateDir: String = XDG.stateHome + "/thegrid"
-    ) -> AcquireResult {
-        let path = lockPath(forSocketPath: socketPath, stateDir: stateDir)
+    static func acquire(forSocketPath socketPath: String) -> AcquireResult {
+        let path = lockPath(forSocketPath: socketPath)
         return acquire(atPath: path)
     }
 
@@ -93,8 +88,16 @@ final class InstanceLock {
             return .failed(errno: errno, lockPath: path)
         }
 
-        if posixFlock(fd, LOCK_EX | LOCK_NB) == 0 {
-            writePID(getpid(), to: fd)
+        var flockResult: Int32
+        repeat {
+            flockResult = flock(fd, LOCK_EX | LOCK_NB)
+        } while flockResult == -1 && errno == EINTR
+
+        if flockResult == 0 {
+            if let writeErr = writePID(getpid(), to: fd) {
+                Darwin.close(fd)
+                return .failed(errno: writeErr, lockPath: path)
+            }
             return .acquired(InstanceLock(path: path, fd: fd))
         }
 
@@ -111,18 +114,60 @@ final class InstanceLock {
 
     // MARK: - Helpers
 
-    private static func writePID(_ pid: pid_t, to fd: Int32) {
-        _ = Darwin.ftruncate(fd, 0)
-        _ = Darwin.lseek(fd, 0, SEEK_SET)
-        let bytes = Array("\(pid)\n".utf8)
-        bytes.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            _ = Darwin.write(fd, base, raw.count)
+    /// Canonicalize a directory path with `realpath(3)`. If the directory does
+    /// not yet exist, canonicalizes the nearest existing ancestor and appends
+    /// the remaining path components.
+    private static func canonicalizeDirectory(_ dirPath: String) -> String {
+        if let resolved = Darwin.realpath(dirPath, nil) {
+            defer { Darwin.free(resolved) }
+            return String(cString: resolved)
         }
+        let nsDir = dirPath as NSString
+        let parent = nsDir.deletingLastPathComponent
+        let leaf = nsDir.lastPathComponent
+        if parent.isEmpty || parent == dirPath || leaf.isEmpty {
+            return dirPath
+        }
+        let canonicalParent = canonicalizeDirectory(parent)
+        return (canonicalParent as NSString).appendingPathComponent(leaf)
+    }
+
+    /// Write `pid` to `fd`, checking `ftruncate`, `lseek`, and `write` return
+    /// codes. Returns `nil` on success or the failing `errno` value.
+    private static func writePID(_ pid: pid_t, to fd: Int32) -> Int32? {
+        var truncResult: Int32
+        repeat {
+            truncResult = Darwin.ftruncate(fd, 0)
+        } while truncResult == -1 && errno == EINTR
+        if truncResult != 0 {
+            return errno
+        }
+
+        if Darwin.lseek(fd, 0, SEEK_SET) == -1 {
+            return errno
+        }
+
+        let bytes = Array("\(pid)\n".utf8)
+        var written = 0
+        while written < bytes.count {
+            let n = bytes.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.write(fd, base.advanced(by: written), bytes.count - written)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return errno
+            }
+            if n == 0 {
+                return EIO
+            }
+            written += n
+        }
+        return nil
     }
 
     private static func readPID(from fd: Int32) -> pid_t? {
-        _ = Darwin.lseek(fd, 0, SEEK_SET)
+        guard Darwin.lseek(fd, 0, SEEK_SET) != -1 else { return nil }
         var buf = [UInt8](repeating: 0, count: 64)
         let n = Darwin.read(fd, &buf, buf.count)
         guard n > 0 else { return nil }
@@ -130,16 +175,5 @@ final class InstanceLock {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard let pid = pid_t(str), pid > 0 else { return nil }
         return pid
-    }
-
-    /// Deterministic 64-bit FNV-1a hash (unlike Swift's Hasher, which is
-    /// randomly seeded per process).
-    private static func fnv1a64Hex(_ input: String) -> String {
-        var hash: UInt64 = 0xcbf29ce484222325
-        for byte in input.utf8 {
-            hash ^= UInt64(byte)
-            hash = hash &* 0x100000001b3
-        }
-        return String(format: "%016llx", hash)
     }
 }
