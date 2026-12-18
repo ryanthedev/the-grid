@@ -8,6 +8,110 @@
 import Foundation
 import ApplicationServices
 
+// MARK: - AX .apiDisabled Diagnostic Cooldown Gate
+
+/// Thread-safe per-PID cooldown gate for rate-limited AX `.apiDisabled` (-25211)
+/// diagnostics. Prevents log flooding across 3s poll ticks while ensuring disabled
+/// AX access is surfaced loudly instead of silently leaving windows `role == nil`.
+final class AXDisabledDiagnosticGate: @unchecked Sendable {
+    static let defaultCooldown: CFAbsoluteTime = 60.0
+
+    private let lock = NSLock()
+    private let cooldown: CFAbsoluteTime
+    private var lastLoggedAt: [pid_t: CFAbsoluteTime] = [:]
+
+    init(cooldown: CFAbsoluteTime = defaultCooldown) {
+        self.cooldown = cooldown
+    }
+
+    /// Returns true when `error` is `.apiDisabled` and `pid` has not been logged
+    /// within `cooldown`, recording `now` on an allowed emission.
+    func shouldLog(
+        error: AXError,
+        pid: pid_t,
+        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) -> Bool {
+        guard error == .apiDisabled else { return false }
+        return lock.withLock {
+            if let last = lastLoggedAt[pid], (now - last) < cooldown {
+                return false
+            }
+            lastLoggedAt[pid] = now
+            return true
+        }
+    }
+
+    /// Remove tracking for a terminated PID so reused PIDs start fresh.
+    func remove(pid: pid_t) {
+        lock.withLock {
+            _ = lastLoggedAt.removeValue(forKey: pid)
+        }
+    }
+
+    /// Clear all tracked cooldown timestamps.
+    func reset() {
+        lock.withLock {
+            lastLoggedAt.removeAll()
+        }
+    }
+}
+
+// MARK: - Observer Give-Up Recovery Tracker
+
+/// Tracks PIDs whose AX observer registration exhausted retries (`giveUp`) so
+/// activating the app later can retry registration after a bounded cooldown
+/// instead of leaving the app permanently unobserved.
+struct ObserverRecoveryTracker {
+    static let defaultCooldown: CFAbsoluteTime = 30.0
+
+    private let cooldown: CFAbsoluteTime
+    private var failedAt: [pid_t: CFAbsoluteTime] = [:]
+
+    init(cooldown: CFAbsoluteTime = defaultCooldown) {
+        self.cooldown = cooldown
+    }
+
+    /// Record that observer registration hit `giveUp` for `pid` at `now`.
+    mutating func recordGiveUp(pid: pid_t, at now: CFAbsoluteTime) {
+        failedAt[pid] = now
+    }
+
+    /// Whether `pid` is currently tracked as having failed observer registration.
+    func isFailed(pid: pid_t) -> Bool {
+        failedAt[pid] != nil
+    }
+
+    /// Decide whether activating `pid` at `now` should retry observer registration.
+    /// Consumes the failed record when returning true (a subsequent `giveUp` will
+    /// record a fresh timestamp and start a new cooldown window).
+    mutating func shouldRetryOnActivation(
+        pid: pid_t,
+        hasObserver: Bool,
+        inFlight: Bool,
+        now: CFAbsoluteTime
+    ) -> Bool {
+        if hasObserver {
+            failedAt.removeValue(forKey: pid)
+            return false
+        }
+        guard !inFlight else { return false }
+        guard let gaveUpAt = failedAt[pid] else { return false }
+        guard (now - gaveUpAt) >= cooldown else { return false }
+        failedAt.removeValue(forKey: pid)
+        return true
+    }
+
+    /// Clear failure state for `pid` (observer installed or app terminated).
+    mutating func clear(pid: pid_t) {
+        failedAt.removeValue(forKey: pid)
+    }
+
+    /// Clear all tracked failure state (shutdown or full observer rebuild).
+    mutating func clearAll() {
+        failedAt.removeAll()
+    }
+}
+
 /// Manages AX accessibility observer for a single application
 class ApplicationObserver {
     let pid: pid_t

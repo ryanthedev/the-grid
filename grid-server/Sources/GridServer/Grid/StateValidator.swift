@@ -96,6 +96,12 @@ actor StateValidator {
     // unconditionally clears it via resume() in handleSystemWake.
     private var paused: Bool = false
 
+    // Monotonic epoch bumped whenever orphan counts are reset or pause/resume
+    // flips. Guards pruneAXOrphanedWindows against actor reentrancy across
+    // `await getAXWindowIDs(pid:)` so a mid-pass pause or space-switch reset
+    // aborts the stale pass rather than pruning or re-counting live windows.
+    private var orphanResetEpoch: UInt64 = 0
+
     // MARK: - Initialization
 
     init(
@@ -131,6 +137,7 @@ actor StateValidator {
     // reassigns space IDs — windows on the affected space become temporarily
     // invisible to AX during the transition and would otherwise be pruned.
     func resetOrphanCounts(for windowIDs: [UInt32]) {
+        orphanResetEpoch &+= 1
         var cleared = 0
         for wid in windowIDs {
             if axOrphanCounts.removeValue(forKey: wid) != nil {
@@ -151,6 +158,7 @@ actor StateValidator {
     // Distinct from resetOrphanCounts(for:): this clears the entire map
     // rather than a specific subset.
     func resetAllOrphanCounts() {
+        orphanResetEpoch &+= 1
         let cleared = axOrphanCounts.count
         axOrphanCounts.removeAll()
         if cleared > 0 {
@@ -169,6 +177,7 @@ actor StateValidator {
     func pause() {
         if !paused {
             paused = true
+            orphanResetEpoch &+= 1
             jlog("validate.pause")
         }
     }
@@ -178,6 +187,7 @@ actor StateValidator {
     func resume() {
         if paused {
             paused = false
+            orphanResetEpoch &+= 1
             jlog("validate.resume")
         }
     }
@@ -356,9 +366,11 @@ actor StateValidator {
     // Uses a 2-cycle threshold to avoid false positives during transient states
     // (app launch, window animation, etc.).
     private func pruneAXOrphanedWindows(wmState: WindowManagerState) async -> Int {
-        guard let gridState else { return 0 }
+        guard let gridState, !paused else { return 0 }
 
+        let epochAtStart = orphanResetEpoch
         let allTrackedIDs = await gridState.getAllWindowIDs()
+        guard !paused, orphanResetEpoch == epochAtStart else { return 0 }
         var stillOrphaned: Set<UInt32> = []
 
         // Spaces showing on some display right now.
@@ -382,6 +394,9 @@ actor StateValidator {
 
         for (pid, windowIDs) in pidToWindows {
             let axWindowIDs = await getAXWindowIDs(pid: pid)
+            // Abort the pass if pause/resume or an orphan-count reset
+            // interleaved while suspended on off-actor AX IPC.
+            guard !paused, orphanResetEpoch == epochAtStart else { return 0 }
             // If AX query failed entirely (app busy, no permission), skip — don't prune
             guard let axWindowIDs else { continue }
 
@@ -402,6 +417,7 @@ actor StateValidator {
         // Prune windows that exceeded the threshold
         var pruned = 0
         for (windowID, count) in axOrphanCounts where count >= axOrphanThreshold {
+            guard !paused, orphanResetEpoch == epochAtStart else { break }
             // An ax_orphan is not a death: SkyLight still reports bounds, the
             // owning process is alive, only AX has stopped exposing it. Keep
             // any rejection on the wid -- clearing it here is what made a

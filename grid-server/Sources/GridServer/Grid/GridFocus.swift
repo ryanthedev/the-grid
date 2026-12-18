@@ -134,19 +134,32 @@ class GridFocus {
             throw GridFocusError.noCellsWithWindows
         }
 
-        // Find adjacent cells on current display
-        let adjacentMap = GridLayout.getAdjacentCells(cellID: currentCell, cellBounds: calculated.cellBounds)
-        var candidates = adjacentMap[direction] ?? []
+        // Build live window counts for every cell on the current display
+        let liveWindowIDs = Set(wmState.windows.keys.compactMap(UInt32.init))
+        let allCellCounts = await cellWindowCounts(
+            spaceID: spaceID,
+            cellIDs: Array(calculated.cellBounds.keys),
+            liveWindowIDs: liveWindowIDs
+        )
+
+        // Walk through empty cells in direction on the current display
+        var targetCell = findNextNonEmptyCellInDirection(
+            from: currentCell,
+            direction: direction,
+            cellBounds: calculated.cellBounds,
+            cellWindowCounts: allCellCounts
+        )
 
         jlog("focus.move", data: [
             "dir": direction.rawValue,
             "cell": currentCell,
-            "candidates": candidates.count,
+            "target": targetCell ?? "none",
             "allCells": calculated.cellBounds.count
         ])
 
-        if candidates.isEmpty {
-            // Try cross-display first
+        if targetCell == nil {
+            // No non-empty cell further in direction on current display —
+            // try cross-display first
             do {
                 let windowID = try await moveFocusCrossDisplay(
                     direction: direction,
@@ -177,27 +190,19 @@ class GridFocus {
                 // Cross-display failed — fall through to wrap-around
             }
 
-            // Wrap: find cells on opposite edge of current display
-            candidates = findWrapTarget(direction: direction, currentCell: currentCell, cellBounds: calculated.cellBounds)
-            if candidates.isEmpty {
-                throw GridFocusError.noCellInDirection
-            }
+            // Wrap: find non-empty cell starting from opposite edge of current display
+            targetCell = findWrapNonEmptyCell(
+                direction: direction,
+                currentCell: currentCell,
+                cellBounds: calculated.cellBounds,
+                cellWindowCounts: allCellCounts
+            )
         }
 
-        // #8: order candidates by closeness, then pick the first that actually
-        // has windows. Pressing toward an empty cell (e.g. the usually-empty
-        // 'notify' cell) must skip to the next non-empty cell / wrap target
-        // instead of dead-ending on noWindowsInCell.
-        let orderedCandidates = orderCandidatesByCloseness(
-            currentCell: currentCell, candidates: candidates, cellBounds: calculated.cellBounds)
-        let candidateCounts = await cellWindowCounts(
-            spaceID: spaceID, cellIDs: orderedCandidates)
-        guard let targetCell = selectNonEmptyCandidate(
-            orderedCandidates: orderedCandidates, cellWindowCounts: candidateCounts) else {
+        guard let targetCell else {
             jlog("focus.skip_empty", data: [
                 "dir": direction.rawValue,
                 "cell": currentCell,
-                "candidates": orderedCandidates.count,
             ])
             throw GridFocusError.noCellInDirection
         }
@@ -689,20 +694,46 @@ class GridFocus {
         let targetDisplayBounds = getDisplayBounds(adjacentDisplay.uuid, wmState.displays)
         let currentBounds = currentCellBounds[currentCell] ?? .zero
 
-        // Select target cell: prefer last-focused, fallback to closest by visual position
-        let targetCell = selectCrossDisplayTargetCell(
+        // Select ordered non-empty candidate cells: prefer last-focused if
+        // populated, then closest non-empty cells by visual position
+        let liveWindowIDs = Set(wmState.windows.keys.compactMap(UInt32.init))
+        let targetCells = orderCrossDisplayTargetCells(
             targetSpaceState: targetSpaceState,
             targetCellBounds: targetCellBounds,
             currentCellBounds: currentBounds,
             currentDisplayBounds: currentDisplayBounds,
-            targetDisplayBounds: targetDisplayBounds
+            targetDisplayBounds: targetDisplayBounds,
+            liveWindowIDs: liveWindowIDs
         )
-        guard !targetCell.isEmpty else {
+        guard !targetCells.isEmpty else {
             throw GridFocusError.noCellsOnAdjacentDisplay
         }
 
-        // Focus the cell on the target space
-        var windowID = try await focusCellByID(spaceID: targetSpaceIDStr, cellID: targetCell)
+        // Focus the first candidate cell that succeeds; if a cell turns out
+        // empty or unfocusable, fall back to the next non-empty cell on the
+        // target display instead of aborting cross-display navigation
+        var focusedCell: String?
+        var focusedWindowID: UInt32?
+        var lastError: Error?
+        for candidateCell in targetCells {
+            do {
+                let wid = try await focusCellByID(spaceID: targetSpaceIDStr, cellID: candidateCell)
+                focusedCell = candidateCell
+                focusedWindowID = wid
+                break
+            } catch let error as GridFocusError {
+                switch error {
+                case .noWindowsInCell, .allWindowsUnfocusable:
+                    lastError = error
+                    continue
+                default:
+                    throw error
+                }
+            }
+        }
+        guard let targetCell = focusedCell, var windowID = focusedWindowID else {
+            throw lastError ?? GridFocusError.noCellsOnAdjacentDisplay
+        }
 
         // Tell StateManager the target space is now active so subsequent
         // syncBordersForCurrentSpace calls (from suppression release) use
@@ -939,13 +970,133 @@ class GridFocus {
         return sqrt(dx * dx + dy * dy)
     }
 
+    // findNextNonEmptyCellInDirection: walk from currentCell in direction via
+    // GridLayout.getAdjacentCells, stepping through empty cells (tracking
+    // visited cells) to find the closest non-empty cell further in direction on
+    // the same display.
+    func findNextNonEmptyCellInDirection(
+        from currentCell: String,
+        direction: GridDirection,
+        cellBounds: [String: CGRect],
+        cellWindowCounts: [String: Int]
+    ) -> String? {
+        var visited: Set<String> = [currentCell]
+        var frontier: [String] = [currentCell]
+
+        while !frontier.isEmpty {
+            var nextHopSet: Set<String> = []
+            for cellID in frontier {
+                let adj = GridLayout.getAdjacentCells(cellID: cellID, cellBounds: cellBounds)
+                for neighbor in adj[direction] ?? [] where !visited.contains(neighbor) {
+                    nextHopSet.insert(neighbor)
+                }
+            }
+            if nextHopSet.isEmpty {
+                return nil
+            }
+
+            let ordered = orderCandidatesByCloseness(
+                currentCell: currentCell,
+                candidates: Array(nextHopSet),
+                cellBounds: cellBounds
+            )
+            visited.formUnion(ordered)
+
+            if let target = selectNonEmptyCandidate(
+                orderedCandidates: ordered,
+                cellWindowCounts: cellWindowCounts
+            ) {
+                return target
+            }
+
+            frontier = ordered
+        }
+
+        return nil
+    }
+
+    // findWrapNonEmptyCell: find a non-empty wrap-around target on the current
+    // display, starting from the opposite edge and stepping in direction through
+    // empty cells if the opposite edge itself is empty.
+    func findWrapNonEmptyCell(
+        direction: GridDirection,
+        currentCell: String,
+        cellBounds: [String: CGRect],
+        cellWindowCounts: [String: Int]
+    ) -> String? {
+        let edgeCandidates = findWrapTarget(
+            direction: direction,
+            currentCell: currentCell,
+            cellBounds: cellBounds
+        )
+        guard !edgeCandidates.isEmpty else { return nil }
+
+        let orderedEdge = orderCandidatesByCloseness(
+            currentCell: currentCell,
+            candidates: edgeCandidates,
+            cellBounds: cellBounds
+        )
+        if let target = selectNonEmptyCandidate(
+            orderedCandidates: orderedEdge,
+            cellWindowCounts: cellWindowCounts
+        ) {
+            return target
+        }
+
+        // Opposite edge cells are all empty — walk inward in direction from the
+        // opposite edge, measuring closeness to the primary opposite-edge cell.
+        let anchorCell = orderedEdge[0]
+        var visited: Set<String> = [currentCell]
+        visited.formUnion(orderedEdge)
+        var frontier = orderedEdge
+
+        while !frontier.isEmpty {
+            var nextHopSet: Set<String> = []
+            for cellID in frontier {
+                let adj = GridLayout.getAdjacentCells(cellID: cellID, cellBounds: cellBounds)
+                for neighbor in adj[direction] ?? [] where !visited.contains(neighbor) {
+                    nextHopSet.insert(neighbor)
+                }
+            }
+            if nextHopSet.isEmpty {
+                return nil
+            }
+
+            let ordered = orderCandidatesByCloseness(
+                currentCell: anchorCell,
+                candidates: Array(nextHopSet),
+                cellBounds: cellBounds
+            )
+            visited.formUnion(ordered)
+
+            if let target = selectNonEmptyCandidate(
+                orderedCandidates: ordered,
+                cellWindowCounts: cellWindowCounts
+            ) {
+                return target
+            }
+
+            frontier = ordered
+        }
+
+        return nil
+    }
+
     // cellWindowCounts: live window count per candidate cell (for #8 skip).
-    private func cellWindowCounts(spaceID: String, cellIDs: [String]) async -> [String: Int] {
+    private func cellWindowCounts(
+        spaceID: String,
+        cellIDs: [String],
+        liveWindowIDs: Set<UInt32>? = nil
+    ) async -> [String: Int] {
         guard let gridState else { return [:] }
         var counts: [String: Int] = [:]
         for cellID in cellIDs {
             let windows = await gridState.getCellWindows(spaceID: spaceID, cellID: cellID)
-            counts[cellID] = windows.count
+            if let liveWindowIDs {
+                counts[cellID] = windows.filter { liveWindowIDs.contains($0) }.count
+            } else {
+                counts[cellID] = windows.count
+            }
         }
         return counts
     }
@@ -1021,46 +1172,75 @@ class GridFocus {
         return closestCell
     }
 
-    // selectCrossDisplayTargetCell: choose cell when crossing displays
-    private func selectCrossDisplayTargetCell(
+    // orderCrossDisplayTargetCells: return candidate non-empty cells on the
+    // target display in priority order: previously focused cell first (if it
+    // has windows), followed by remaining non-empty cells sorted by closeness
+    // to the mapped visual position.
+    func orderCrossDisplayTargetCells(
         targetSpaceState: GridSpaceStateData?,
         targetCellBounds: [String: CGRect],
         currentCellBounds: CGRect,
         currentDisplayBounds: CGRect,
-        targetDisplayBounds: CGRect
-    ) -> String {
-        // Check if target space has a previously focused cell with windows
-        if let targetSpace = targetSpaceState,
-           !targetSpace.focusedCell.isEmpty,
-           targetCellBounds[targetSpace.focusedCell] != nil,
-           let cellState = targetSpace.cells[targetSpace.focusedCell],
-           !cellState.windows.isEmpty {
-            return targetSpace.focusedCell
+        targetDisplayBounds: CGRect,
+        liveWindowIDs: Set<UInt32>? = nil
+    ) -> [String] {
+        guard let targetSpace = targetSpaceState else { return [] }
+
+        func hasWindows(_ cellID: String) -> Bool {
+            guard let cellState = targetSpace.cells[cellID],
+                  !cellState.windows.isEmpty else {
+                return false
+            }
+            guard let liveWindowIDs else { return true }
+            return cellState.windows.contains { liveWindowIDs.contains($0) }
         }
 
-        // Fall back to closest cell WITH WINDOWS based on visual position mapping
+        var ordered: [String] = []
+
+        // Prefer previously focused cell when it exists in the layout and has windows
+        if !targetSpace.focusedCell.isEmpty,
+           targetCellBounds[targetSpace.focusedCell] != nil,
+           hasWindows(targetSpace.focusedCell) {
+            ordered.append(targetSpace.focusedCell)
+        }
+
+        // Order remaining non-empty cells by visual position closeness
         let targetPoint = matchVisualPosition(
             sourceCell: currentCellBounds,
             sourceDisplay: currentDisplayBounds,
             targetDisplay: targetDisplayBounds
         )
-
-        // Filter to only cells with windows on target space
-        var cellsWithWindows: [String: CGRect] = [:]
-        if let targetSpace = targetSpaceState {
-            for (cellID, bounds) in targetCellBounds {
-                if let cellState = targetSpace.cells[cellID], !cellState.windows.isEmpty {
-                    cellsWithWindows[cellID] = bounds
-                }
-            }
+        let remaining = targetCellBounds.keys.filter { cellID in
+            !ordered.contains(cellID) && hasWindows(cellID)
         }
-
-        if !cellsWithWindows.isEmpty {
-            return findClosestCellToPoint(point: targetPoint, cellBounds: cellsWithWindows)
+        let sortedRemaining = remaining.sorted { a, b in
+            let da = distance(targetCellBounds[a]?.center, targetPoint)
+            let db = distance(targetCellBounds[b]?.center, targetPoint)
+            if da != db { return da < db }
+            return a < b
         }
+        ordered.append(contentsOf: sortedRemaining)
 
-        // No cells with windows
-        return ""
+        return ordered
+    }
+
+    // selectCrossDisplayTargetCell: choose cell when crossing displays
+    func selectCrossDisplayTargetCell(
+        targetSpaceState: GridSpaceStateData?,
+        targetCellBounds: [String: CGRect],
+        currentCellBounds: CGRect,
+        currentDisplayBounds: CGRect,
+        targetDisplayBounds: CGRect,
+        liveWindowIDs: Set<UInt32>? = nil
+    ) -> String {
+        return orderCrossDisplayTargetCells(
+            targetSpaceState: targetSpaceState,
+            targetCellBounds: targetCellBounds,
+            currentCellBounds: currentCellBounds,
+            currentDisplayBounds: currentDisplayBounds,
+            targetDisplayBounds: targetDisplayBounds,
+            liveWindowIDs: liveWindowIDs
+        ).first ?? ""
     }
 
     // ============================================================

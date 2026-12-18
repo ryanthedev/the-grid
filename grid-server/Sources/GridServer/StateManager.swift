@@ -90,6 +90,11 @@ actor StateManager: StateEventHandler, StateProvider {
     // TOCTOU window where a second createObserver for the same pid passes the
     // nil guard and installs a duplicate live AXObserver.
     private var observerCreationInFlight: Set<pid_t> = []
+    // PIDs whose observer registration exhausted retries (giveUp) and are
+    // eligible for activation-triggered recovery after cooldown.
+    private var observerRecovery = ObserverRecoveryTracker()
+    // Per-PID rate limiter for AX .apiDisabled (-25211) diagnostics.
+    static let axDisabledDiagnosticGate = AXDisabledDiagnosticGate()
 
     // Workspace observer (system-level events)
     private var workspaceObserver: WorkspaceObserver?
@@ -326,6 +331,8 @@ actor StateManager: StateEventHandler, StateProvider {
         cliFocusTimestamps.removeAll()
         axNilRoleStreak.removeAll()
         axNilRoleRetryAt.removeAll()
+        observerRecovery.clearAll()
+        Self.axDisabledDiagnosticGate.reset()
 
         jlog("state.shutdown.done", data: ["observers_stopped": pids.count])
     }
@@ -834,13 +841,41 @@ actor StateManager: StateEventHandler, StateProvider {
         return AXWindowProperties()
     }
 
+    /// Emit a rate-limited diagnostic when AX reports `.apiDisabled` (-25211)
+    /// for a PID so disabled accessibility is visible instead of silently leaving
+    /// windows with `role == nil`.
+    @discardableResult
+    static func logAXAPIDisabledIfAllowed(
+        error: AXError,
+        pid: pid_t,
+        appName: String,
+        windowCount: Int,
+        gate: AXDisabledDiagnosticGate = axDisabledDiagnosticGate,
+        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent(),
+        emit: (String, [String: Any]) -> Void = { ev, data in jlog(ev, data: data) }
+    ) -> Bool {
+        guard gate.shouldLog(error: error, pid: pid, now: now) else {
+            return false
+        }
+        emit("ax.app.disabled", [
+            "pid": Int(pid),
+            "app": appName,
+            "err": Int(error.rawValue),
+            "windows": windowCount,
+        ])
+        return true
+    }
+
     /// Batch-fetch AX properties for multiple windows grouped by PID.
     ///
     /// Performs ONE `kAXWindowsAttribute` query per PID (instead of one per
     /// window) and resolves all requested window IDs for that PID against the
     /// returned element list. Purely synchronous — callers must run this off
     /// the StateManager actor (e.g. on `axPollQueue`).
-    static func fetchAXPropertiesBatched(byPID: [pid_t: [UInt32]]) -> [UInt32: AXWindowProperties] {
+    static func fetchAXPropertiesBatched(
+        byPID: [pid_t: [UInt32]],
+        appNames: [pid_t: String] = [:]
+    ) -> [UInt32: AXWindowProperties] {
         var results: [UInt32: AXWindowProperties] = [:]
 
         for (pid, windowIDs) in byPID where !windowIDs.isEmpty {
@@ -854,6 +889,17 @@ actor StateManager: StateEventHandler, StateProvider {
             guard windowsResult == .success,
                   let windows = windowsValue as? [AXUIElement],
                   !windows.isEmpty else {
+                if windowsResult == .apiDisabled {
+                    let resolvedName = appNames[pid]
+                        ?? NSRunningApplication(processIdentifier: pid)?.localizedName
+                        ?? "unknown"
+                    Self.logAXAPIDisabledIfAllowed(
+                        error: windowsResult,
+                        pid: pid,
+                        appName: resolvedName,
+                        windowCount: windowIDs.count
+                    )
+                }
                 continue
             }
 
@@ -898,11 +944,15 @@ actor StateManager: StateEventHandler, StateProvider {
     /// Run batched per-PID AX queries off the StateManager actor onto a
     /// dedicated non-cooperative utility queue.
     private nonisolated func batchQueryAXPropertiesOffActor(
-        byPID: [pid_t: [UInt32]]
+        byPID: [pid_t: [UInt32]],
+        appNames: [pid_t: String] = [:]
     ) async -> [UInt32: AXWindowProperties] {
         await withCheckedContinuation { continuation in
             axPollQueue.async {
-                let results = StateManager.fetchAXPropertiesBatched(byPID: byPID)
+                let results = StateManager.fetchAXPropertiesBatched(
+                    byPID: byPID,
+                    appNames: appNames
+                )
                 continuation.resume(returning: results)
             }
         }
@@ -1772,6 +1822,7 @@ var windows: [String: WindowState] = [:]
         // fresh createObserver) for this pid must be allowed to proceed (#33).
         observerCreationInFlight.remove(pid)
         guard let delay = ObserverRetryPolicy.nextDelay(attempt: attempt) else {
+            observerRecovery.recordGiveUp(pid: pid, at: CFAbsoluteTimeGetCurrent())
             jlog("ax.observer.create.failed", data: [
                 "pid": pid,
                 "app": appName ?? "unknown",
@@ -1807,6 +1858,34 @@ var windows: [String: WindowState] = [:]
         }
         applicationObservers[pid] = observer
         observerCreationInFlight.remove(pid)
+        observerRecovery.clear(pid: pid)
+    }
+
+    /// Retry AX observer registration when an application whose registration
+    /// previously hit `giveUp` is activated after the recovery cooldown.
+    @discardableResult
+    func retryObserverIfFailed(
+        pid: pid_t,
+        appName: String? = nil,
+        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    ) -> Bool {
+        let hasObserver = applicationObservers[pid] != nil
+        let inFlight = observerCreationInFlight.contains(pid)
+        guard observerRecovery.shouldRetryOnActivation(
+            pid: pid,
+            hasObserver: hasObserver,
+            inFlight: inFlight,
+            now: now
+        ) else {
+            return false
+        }
+        let resolvedName = appName ?? state.applications[String(pid)]?.localizedName
+        jlog("ax.observer.retry.activate", data: [
+            "pid": Int(pid),
+            "app": resolvedName ?? "unknown",
+        ])
+        createObserver(pid: pid, appName: resolvedName, attempt: 0)
+        return true
     }
 
     /// Remove an AX observer for a specific application
@@ -1826,6 +1905,7 @@ var windows: [String: WindowState] = [:]
 
         // Now safe to remove - no more callbacks can arrive
         applicationObservers.removeValue(forKey: pid)
+        observerRecovery.clear(pid: pid)
 
         jlog("ax.observer.stop", data: ["pid": pid])
     }
@@ -2000,7 +2080,16 @@ var windows: [String: WindowState] = [:]
             if let axFetcher {
                 axResults = await axFetcher(axCandidatesByPID)
             } else {
-                axResults = await batchQueryAXPropertiesOffActor(byPID: axCandidatesByPID)
+                var appNamesByPID: [pid_t: String] = [:]
+                for pid in axCandidatesByPID.keys {
+                    if let name = state.applications[String(pid)]?.localizedName {
+                        appNamesByPID[pid] = name
+                    }
+                }
+                axResults = await batchQueryAXPropertiesOffActor(
+                    byPID: axCandidatesByPID,
+                    appNames: appNamesByPID
+                )
             }
         }
 
@@ -2877,8 +2966,10 @@ return
         // Remove application state
         state.applications.removeValue(forKey: pidKey)
 
-        // Remove observer
+        // Remove observer and any failed-observer / disabled-AX tracking
         await removeObserver(for: pid)
+        observerRecovery.clear(pid: pid)
+        Self.axDisabledDiagnosticGate.remove(pid: pid)
 
         // Remove all windows for this PID
         let removedWindowIDs = state.windows.values.filter { $0.pid == pid }.map(\.id)
@@ -3032,6 +3123,7 @@ return
             }
         }
         applicationObservers.removeAll()
+        observerRecovery.clearAll()
 
         // Re-create observers for all running applications
         observeExistingApplications()

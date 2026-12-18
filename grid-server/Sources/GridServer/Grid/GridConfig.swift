@@ -393,6 +393,11 @@ final class GridConfig {
         layouts.map { $0.id }
     }
 
+    // Test seam: inject synthetic layouts without loading YAML from disk
+    func _test_setLayouts(_ testLayouts: [GridLayoutYAML]) {
+        self.layouts = testLayouts
+    }
+
     func getSpaceConfig(spaceID: String) -> GridSpaceConfig? {
         spaces[spaceID]
     }

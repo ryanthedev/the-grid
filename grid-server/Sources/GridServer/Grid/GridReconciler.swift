@@ -1075,6 +1075,8 @@ actor GridReconciler: StateEventHandler {
                 jlog("reconcile.not_standard.refresh_gone", data: ["wid": Int(wid)])
                 continue
             }
+            // Re-check suppression after AX IPC suspension before mutating or adopting
+            guard !suppressReconciliation else { return }
             let appName = windowState.appName ?? ""
             let category = classifyWindow(window: windowState, appName: appName)
             guard category == .standard else { continue }
@@ -1636,6 +1638,10 @@ actor GridReconciler: StateEventHandler {
             return
         }
 
+        // Snapshot action generation before awaiting so an action starting while
+        // this handler is suspended cannot have its focus overwritten on resume.
+        let genAtStart = generation
+
         // Check fence: if this window is fenced, drop the OS event.
         // Fences are per-window: other windows' events pass through normally.
         if isWindowFenced(windowID) {
@@ -1690,8 +1696,26 @@ actor GridReconciler: StateEventHandler {
 
         // Update GridState focus to match OS focus
         let cellID = await gridState.getWindowCell(windowID: windowID, inSpace: spaceID)
+        let cellWindows: [UInt32]
         if let cellID {
-            let cellWindows = await gridState.getCellWindows(spaceID: spaceID, cellID: cellID)
+            cellWindows = await gridState.getCellWindows(spaceID: spaceID, cellID: cellID)
+        } else {
+            cellWindows = []
+        }
+
+        // Re-check suppression, action generation, and window fence after awaits
+        // so a stale pre-action focus event cannot clobber an action's focus.
+        let stillFenced = isWindowFenced(windowID)
+        let stillCellMateFenced = stillFenced ? false : await isCellMateOfFencedWindow(windowID)
+        guard !suppressReconciliation,
+              generation == genAtStart,
+              !stillFenced,
+              !stillCellMateFenced else {
+            jlog("reconcile.focus.suppressed", data: ["wid": windowID, "postAwait": true])
+            return
+        }
+
+        if let cellID {
             let windowIndex = cellWindows.firstIndex(of: windowID) ?? 0
             await gridState.setFocus(spaceID: spaceID, cellID: cellID, windowIndex: windowIndex)
         }

@@ -183,12 +183,18 @@ class WorkspaceObserver {
             return
         }
 
+        let pid = app.processIdentifier
+        let appName = app.localizedName
+
         // #17: stamp in-order before the Task{} (the NSWorkspace notification
         // fires in-order; the Task can reorder relative to AX focus events).
         let seq = FocusEventSequence.next()
         Task {
+            // Retry AX observer registration if this PID previously hit giveUp
+            await self.stateManager?.retryObserverIfFailed(pid: pid, appName: appName)
+
             // Query the focused window of the activated app
-            let windowID = getFocusedWindowID(for: app.processIdentifier)
+            let windowID = getFocusedWindowID(for: pid)
 
             let focusState = FocusState(
                 windowID: windowID,
@@ -203,7 +209,7 @@ class WorkspaceObserver {
 
     /// Get the focused window ID for an application
     private func getFocusedWindowID(for pid: pid_t) -> UInt32? {
-        let appElement = AXUIElementCreateApplication(pid)
+        let appElement = makeAppElement(pid: pid)
 
         var focusedWindow: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(

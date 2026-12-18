@@ -265,6 +265,10 @@ final class EventAllowlistTests: XCTestCase {
         // #16 regression fix: SLS-fallback space move issued but not confirmed
         // within the verification retry window (best-effort success).
         "warn.move.sls_unverified",
+
+        // AX .apiDisabled diagnostic and post-giveUp observer activation retry.
+        "ax.app.disabled",
+        "ax.observer.retry.activate",
     ]
 
     // Resolve the Sources/GridServer root by walking up from this file.
