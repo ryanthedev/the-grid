@@ -1546,15 +1546,21 @@ completion(Response(id: request.id, result: AnyCodable(["success": true])))
         // grid.geometry.snapshot -- {} -> { revision, displays: [...], borderWindowIDs: [...] }
         register(method: "grid.geometry.snapshot") { [weak self] request, completion in
             Task {
-                let revision = geometryNotifier?.currentRevision ?? 0
-                let borderWindowIDs = await self?.simpleBorderManager?.activeBorderWindowIDs() ?? []
-                let snapshot = await GridGeometrySnapshotBuilder.capture(
-                    revision: revision,
-                    stateProvider: stateManager,
-                    gridState: gridState,
-                    gridConfig: gridConfig,
-                    borderWindowIDs: borderWindowIDs
-                )
+                // Retry up to 2 times if the geometry revision changes mid-capture
+                // so a snapshot never mixes state from two revisions.
+                let snapshot = await GridGeometrySnapshotBuilder.captureWithRevisionCheck(
+                    notifier: geometryNotifier,
+                    maxRetries: 2
+                ) { revision in
+                    let borderWindowIDs = await self?.simpleBorderManager?.activeBorderWindowIDs() ?? []
+                    return await GridGeometrySnapshotBuilder.capture(
+                        revision: revision,
+                        stateProvider: stateManager,
+                        gridState: gridState,
+                        gridConfig: gridConfig,
+                        borderWindowIDs: borderWindowIDs
+                    )
+                }
                 completion(Response(
                     id: request.id,
                     result: AnyCodable(snapshot)

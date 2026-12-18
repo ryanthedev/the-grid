@@ -50,6 +50,7 @@ actor GridReconciler: StateEventHandler {
         private weak var gridApply: GridApply?
         private weak var gridFocus: GridFocus?
         private weak var windowController: (any WindowController)?
+        private weak var geometryNotifier: GridGeometryNotifier?
 
         var suppressionDepthValue: Int {
             lock.withLock { suppressionDepth }
@@ -215,6 +216,14 @@ actor GridReconciler: StateEventHandler {
 
         func getWindowController() -> (any WindowController)? {
             lock.withLock { windowController }
+        }
+
+        func setGeometryNotifier(_ notifier: GridGeometryNotifier?) {
+            lock.withLock { geometryNotifier = notifier }
+        }
+
+        func getGeometryNotifier() -> GridGeometryNotifier? {
+            lock.withLock { geometryNotifier }
         }
     }
 
@@ -697,6 +706,10 @@ actor GridReconciler: StateEventHandler {
 
     nonisolated func setWindowController(_ controller: any WindowController) {
         syncState.setWindowController(controller)
+    }
+
+    nonisolated func setGeometryNotifier(_ notifier: GridGeometryNotifier?) {
+        syncState.setGeometryNotifier(notifier)
     }
 
     func setValidator(_ validator: StateValidator) {
@@ -1771,6 +1784,7 @@ actor GridReconciler: StateEventHandler {
         await stateValidator?.resetAllOrphanCounts()
 
         await syncBordersForSpace(spaceID, displayUUID: displayUUID)
+        syncState.getGeometryNotifier()?.notifyGeometryChanged(reason: "space.activated", spaceID: spaceID)
         jlog("reconcile.space.activated", data: ["space": spaceID, "display": displayUUID])
         scheduleMembershipSweep()
     }
@@ -1812,6 +1826,7 @@ actor GridReconciler: StateEventHandler {
     // appRules `tile: true` takes effect a few seconds after saving instead of
     // waiting for the next hotkey or window move.
     nonisolated func handleConfigReload() {
+        syncState.getGeometryNotifier()?.notifyGeometryChanged(reason: "config.reload")
         Task {
             await self.scheduleMembershipSweep()
         }
@@ -1842,6 +1857,7 @@ actor GridReconciler: StateEventHandler {
                 jlog("warn.reconcile.dsp.geometry.errors",
                      data: ["display": displayUUID, "errorCount": errors.count])
             }
+            self.syncState.getGeometryNotifier()?.notifyGeometryChanged(reason: "display.geometry")
         }
         let previous = geometryReapplyTask
         geometryReapplyTask = task
@@ -2074,6 +2090,7 @@ actor GridReconciler: StateEventHandler {
             jlog("warn.reconcile.display.connect.errors",
                  data: ["display": displayUUID, "errorCount": errors.count])
         }
+        syncState.getGeometryNotifier()?.notifyGeometryChanged(reason: "display.connected")
     }
 
     // handleDisplayDisconnected
@@ -2088,6 +2105,9 @@ actor GridReconciler: StateEventHandler {
     // in cells while preserving layout config for reconnect.
     private func handleDisplayDisconnected(_ displayUUID: String) async {
         jlog("reconcile.display.disconnect", data: ["display": displayUUID])
+        defer {
+            syncState.getGeometryNotifier()?.notifyGeometryChanged(reason: "display.disconnected")
+        }
 
         // Existing: clean up border state for this display
         await borderRenderer?.handleDisplayDisconnected(displayUUID: displayUUID)

@@ -304,11 +304,13 @@ final class GridGeometrySnapshotTests: XCTestCase {
         XCTAssertEqual(concurrentRevs.sorted(), Array(4...(3 + concurrentCount)))
         XCTAssertEqual(notifier.currentRevision, 3 + concurrentCount)
 
-        let (totalEmitted, firstThree): (Int, [(revision: Int, reason: String, spaceID: String?)]) = lock.withLock {
-            (emitted.count, Array(emitted.prefix(3)))
+        let (totalEmitted, emittedRevisions, firstThree): (Int, [Int], [(revision: Int, reason: String, spaceID: String?)]) = lock.withLock {
+            (emitted.count, emitted.map(\.revision), Array(emitted.prefix(3)))
         }
 
         XCTAssertEqual(totalEmitted, 3 + concurrentCount)
+        // Serialized increment + broadcast guarantees emitted revisions are strictly in order
+        XCTAssertEqual(emittedRevisions, Array(1...(3 + concurrentCount)))
         XCTAssertEqual(firstThree[0].revision, 1)
         XCTAssertEqual(firstThree[0].reason, "layout.apply")
         XCTAssertEqual(firstThree[0].spaceID, "10")
@@ -430,5 +432,65 @@ final class GridGeometrySnapshotTests: XCTestCase {
         XCTAssertEqual(result["revision"] as? Int, 2)
         XCTAssertEqual(result["borderWindowIDs"] as? [Int], [7701])
         XCTAssertNotNil(result["displays"] as? [[String: Any]])
+    }
+
+    // MARK: - 6. Snapshot Revision-Consistency Retry
+
+    func testSnapshotCaptureRetriesWhenRevisionChangesMidCapture() async {
+        let notifier = GridGeometryNotifier()
+        notifier.notifyGeometryChanged(reason: "init", spaceID: "1")
+
+        // Case 1: revision changes during attempt 0, stable during attempt 1 -> 2 attempts, returns rev 2
+        var attempts = 0
+        let consistent = await GridGeometrySnapshotBuilder.captureWithRevisionCheck(
+            notifier: notifier,
+            maxRetries: 2
+        ) { rev in
+            attempts += 1
+            if attempts == 1 {
+                notifier.notifyGeometryChanged(reason: "concurrent.apply", spaceID: "1")
+            }
+            return GridGeometrySnapshot(revision: rev, displays: [], borderWindowIDs: [])
+        }
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(consistent.revision, 2)
+
+        // Case 2: revision changes on every attempt -> caps at 1 initial + 2 retries = 3 attempts
+        var boundedAttempts = 0
+        let bounded = await GridGeometrySnapshotBuilder.captureWithRevisionCheck(
+            notifier: notifier,
+            maxRetries: 2
+        ) { rev in
+            boundedAttempts += 1
+            notifier.notifyGeometryChanged(reason: "churn.\(boundedAttempts)", spaceID: "1")
+            return GridGeometrySnapshot(revision: rev, displays: [], borderWindowIDs: [])
+        }
+        XCTAssertEqual(boundedAttempts, 3)
+        XCTAssertEqual(bounded.revision, 4)
+    }
+
+    // MARK: - 7. GridReconciler Geometry Change Notifications
+
+    func testGridReconcilerEmitsGeometryChangedForSpaceDisplayAndConfigEvents() async {
+        let notifier = GridGeometryNotifier()
+        let lock = NSLock()
+        var reasons: [(revision: Int, reason: String, spaceID: String?)] = []
+        notifier.onEventEmitted = { rev, reason, spaceID in
+            lock.lock()
+            reasons.append((rev, reason, spaceID))
+            lock.unlock()
+        }
+
+        let reconciler = GridReconciler()
+        reconciler.setGeometryNotifier(notifier)
+
+        reconciler.handleConfigReload()
+        await reconciler._test_handle(.spaceActivated(spaceID: "42", displayUUID: "DISP-1"))
+        await reconciler._test_handle(.displayDisconnected(displayUUID: "DISP-1"))
+
+        let recorded = lock.withLock { reasons }
+        XCTAssertEqual(recorded.map(\.reason), ["config.reload", "space.activated", "display.disconnected"])
+        XCTAssertEqual(recorded.map(\.revision), [1, 2, 3])
+        XCTAssertEqual(recorded[1].spaceID, "42")
     }
 }

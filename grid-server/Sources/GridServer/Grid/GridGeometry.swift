@@ -75,52 +75,54 @@ struct GridGeometrySnapshot: Codable, Sendable, Equatable {
 
 /// Maintains a monotonically increasing geometry revision counter and broadcasts
 /// lightweight `grid.geometry.changed` invalidation events via `EventBroadcaster`.
+/// Revision increments and broadcasts are serialized on a private serial queue so
+/// revision N+1 can never broadcast ahead of revision N.
 final class GridGeometryNotifier: @unchecked Sendable {
-    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.thegrid.geometry.notifier")
     private var _revision: Int = 0
     private weak var eventBroadcaster: EventBroadcaster?
+    private var _onEventEmitted: ((Int, String, String?) -> Void)?
 
-    /// Optional hook invoked on every emitted event (used by unit tests).
-    var onEventEmitted: ((Int, String, String?) -> Void)?
+    /// Optional hook invoked on the notifier's serial queue for every emitted event (used by unit tests).
+    var onEventEmitted: ((Int, String, String?) -> Void)? {
+        get { queue.sync { _onEventEmitted } }
+        set { queue.sync { _onEventEmitted = newValue } }
+    }
 
     init(eventBroadcaster: EventBroadcaster? = nil) {
         self.eventBroadcaster = eventBroadcaster
     }
 
     func setEventBroadcaster(_ broadcaster: EventBroadcaster?) {
-        lock.lock()
-        eventBroadcaster = broadcaster
-        lock.unlock()
+        queue.sync {
+            eventBroadcaster = broadcaster
+        }
     }
 
     var currentRevision: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return _revision
+        queue.sync { _revision }
     }
 
     /// Increment the geometry revision monotonically and emit a lightweight
     /// `grid.geometry.changed` event to all subscribed clients.
     @discardableResult
     func notifyGeometryChanged(reason: String, spaceID: String? = nil) -> Int {
-        let (nextRevision, broadcaster, hook): (Int, EventBroadcaster?, ((Int, String, String?) -> Void)?) = {
-            lock.lock()
-            defer { lock.unlock() }
+        queue.sync {
             _revision += 1
-            return (_revision, eventBroadcaster, onEventEmitted)
-        }()
+            let nextRevision = _revision
 
-        var payload: [String: Any] = [
-            "revision": nextRevision,
-            "reason": reason,
-        ]
-        if let spaceID, !spaceID.isEmpty {
-            payload["spaceID"] = spaceID
+            var payload: [String: Any] = [
+                "revision": nextRevision,
+                "reason": reason,
+            ]
+            if let spaceID, !spaceID.isEmpty {
+                payload["spaceID"] = spaceID
+            }
+
+            eventBroadcaster?.sendEvent(type: "grid.geometry.changed", data: payload)
+            _onEventEmitted?(nextRevision, reason, spaceID)
+            return nextRevision
         }
-
-        broadcaster?.sendEvent(type: "grid.geometry.changed", data: payload)
-        hook?(nextRevision, reason, spaceID)
-        return nextRevision
     }
 }
 
@@ -279,6 +281,28 @@ enum GridGeometrySnapshotBuilder {
             displayOffsets: config.displayOffsets,
             borderWindowIDs: borderWindowIDs
         )
+    }
+
+    /// Execute a snapshot capture attempt, checking the geometry revision before
+    /// and after async reads and retrying up to `maxRetries` times if the revision
+    /// changed mid-capture so a snapshot never mixes two revisions.
+    static func captureWithRevisionCheck(
+        notifier: GridGeometryNotifier?,
+        maxRetries: Int = 2,
+        captureAttempt: (Int) async -> GridGeometrySnapshot
+    ) async -> GridGeometrySnapshot {
+        let limit = max(0, maxRetries)
+        var lastSnapshot: GridGeometrySnapshot?
+        for attempt in 0...limit {
+            let revBefore = notifier?.currentRevision ?? 0
+            let candidate = await captureAttempt(revBefore)
+            let revAfter = notifier?.currentRevision ?? 0
+            lastSnapshot = candidate
+            if revAfter == revBefore || attempt == limit {
+                return candidate
+            }
+        }
+        return lastSnapshot!
     }
 
     // MARK: - Helpers

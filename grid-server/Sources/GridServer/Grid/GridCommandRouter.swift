@@ -144,7 +144,8 @@ class GridCommandRouter {
             gridConfig: gridConfig,
             gridApply: gridApply,
             gridFocus: gridFocus,
-            stateManager: stateManager
+            stateManager: stateManager,
+            geometryNotifier: geometryNotifier
         )
 
         gridNudge.setup(
@@ -159,6 +160,7 @@ class GridCommandRouter {
         gridReconciler.setApply(gridApply)
         gridReconciler.setFocus(gridFocus)
         gridReconciler.setWindowController(windowManipulator)
+        gridReconciler.setGeometryNotifier(geometryNotifier)
 
         jlog("router.init")
     }

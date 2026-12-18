@@ -32,6 +32,7 @@ class GridResize {
     private weak var gridApply: GridApply?
     private weak var gridFocus: GridFocus?
     private weak var stateManager: StateManager?
+    private weak var geometryNotifier: GridGeometryNotifier?
 
     init() {}
 
@@ -40,14 +41,20 @@ class GridResize {
         gridConfig: GridConfig,
         gridApply: GridApply,
         gridFocus: GridFocus,
-        stateManager: StateManager
+        stateManager: StateManager,
+        geometryNotifier: GridGeometryNotifier? = nil
     ) {
         self.gridState = gridState
         self.gridConfig = gridConfig
         self.gridApply = gridApply
         self.gridFocus = gridFocus
         self.stateManager = stateManager
+        self.geometryNotifier = geometryNotifier
         jlog("resize.init")
+    }
+
+    func setGeometryNotifier(_ notifier: GridGeometryNotifier?) {
+        self.geometryNotifier = notifier
     }
 
     // ============================================================
@@ -117,6 +124,7 @@ class GridResize {
 
         // Reapply layout to reposition windows
         try await gridApply.reapplyLayout(spaceID: spaceID, strategy: .preserve)
+        geometryNotifier?.notifyGeometryChanged(reason: "resize.split", spaceID: spaceID)
 
         jlog("resize.split.done")
     }
@@ -192,6 +200,7 @@ class GridResize {
 
         // Reapply layout
         try await gridApply.reapplyLayout(spaceID: spaceID, strategy: .preserve)
+        geometryNotifier?.notifyGeometryChanged(reason: "resize.splits_reset", spaceID: spaceID)
 
         jlog("resize.splits_reset.done")
     }
@@ -303,6 +312,7 @@ class GridResize {
 
         // Reapply layout
         try await gridApply.reapplyLayout(spaceID: spaceID, strategy: .preserve)
+        geometryNotifier?.notifyGeometryChanged(reason: "resize.cell", spaceID: spaceID)
 
         jlog("resize.cell.done")
     }
@@ -327,6 +337,7 @@ class GridResize {
 
         // Reapply layout
         try await gridApply.reapplyLayout(spaceID: spaceID, strategy: .preserve)
+        geometryNotifier?.notifyGeometryChanged(reason: "resize.ratios_reset", spaceID: spaceID)
 
         jlog("resize.ratios_reset.done")
     }

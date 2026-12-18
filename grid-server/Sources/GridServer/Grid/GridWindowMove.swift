@@ -553,6 +553,8 @@ class GridWindowMove {
         // Release fence after both border syncs complete
         gridReconciler.releaseFence(windowIDs: fencedIDs)
 
+        geometryNotifier?.notifyGeometryChanged(reason: "window.move", spaceID: targetSpaceIDStr)
+
         let tTotal = CFAbsoluteTimeGetCurrent()
         jlog("winmove.cross.timing", data: [
             "wid": windowID,
@@ -663,7 +665,6 @@ class GridWindowMove {
         }
 
         await applyPlacementsViaAX(placements)
-        geometryNotifier?.notifyGeometryChanged(reason: "window.move", spaceID: spaceID)
     }
 
     // buildCellModesAndRatios: resolve cell modes + split ratios for given cells
