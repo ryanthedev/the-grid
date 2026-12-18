@@ -1,0 +1,323 @@
+import CoreGraphics
+import Foundation
+
+// MARK: - Geometry Snapshot Models
+
+struct GridGeometryRect: Codable, Sendable, Equatable {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+
+    init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    init(_ rect: CGRect) {
+        self.x = Double(rect.origin.x)
+        self.y = Double(rect.origin.y)
+        self.width = Double(rect.size.width)
+        self.height = Double(rect.size.height)
+    }
+}
+
+struct GridCellGeometry: Codable, Sendable, Equatable {
+    let id: String
+    let bounds: GridGeometryRect
+    let focusedWindowID: UInt32?
+    let windowIDs: [UInt32]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case bounds
+        case focusedWindowID
+        case windowIDs
+    }
+
+    init(id: String, bounds: GridGeometryRect, focusedWindowID: UInt32?, windowIDs: [UInt32]) {
+        self.id = id
+        self.bounds = bounds
+        self.focusedWindowID = focusedWindowID
+        self.windowIDs = windowIDs
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(bounds, forKey: .bounds)
+        // Always emit focusedWindowID (as null when absent) so capture clients see a stable schema.
+        try container.encode(focusedWindowID, forKey: .focusedWindowID)
+        try container.encode(windowIDs, forKey: .windowIDs)
+    }
+}
+
+struct GridDisplayGeometry: Codable, Sendable, Equatable {
+    let uuid: String
+    let displayID: UInt32
+    let globalBounds: GridGeometryRect
+    let visibleBounds: GridGeometryRect
+    let scale: Double
+    let activeSpaceID: String
+    let layoutID: String
+    let cells: [GridCellGeometry]
+}
+
+struct GridGeometrySnapshot: Codable, Sendable, Equatable {
+    let revision: Int
+    let displays: [GridDisplayGeometry]
+    let borderWindowIDs: [UInt32]
+}
+
+// MARK: - Monotonic Revision Counter & Change Event Broadcaster
+
+/// Maintains a monotonically increasing geometry revision counter and broadcasts
+/// lightweight `grid.geometry.changed` invalidation events via `EventBroadcaster`.
+final class GridGeometryNotifier: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _revision: Int = 0
+    private weak var eventBroadcaster: EventBroadcaster?
+
+    /// Optional hook invoked on every emitted event (used by unit tests).
+    var onEventEmitted: ((Int, String, String?) -> Void)?
+
+    init(eventBroadcaster: EventBroadcaster? = nil) {
+        self.eventBroadcaster = eventBroadcaster
+    }
+
+    func setEventBroadcaster(_ broadcaster: EventBroadcaster?) {
+        lock.lock()
+        eventBroadcaster = broadcaster
+        lock.unlock()
+    }
+
+    var currentRevision: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _revision
+    }
+
+    /// Increment the geometry revision monotonically and emit a lightweight
+    /// `grid.geometry.changed` event to all subscribed clients.
+    @discardableResult
+    func notifyGeometryChanged(reason: String, spaceID: String? = nil) -> Int {
+        let (nextRevision, broadcaster, hook): (Int, EventBroadcaster?, ((Int, String, String?) -> Void)?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            _revision += 1
+            return (_revision, eventBroadcaster, onEventEmitted)
+        }()
+
+        var payload: [String: Any] = [
+            "revision": nextRevision,
+            "reason": reason,
+        ]
+        if let spaceID, !spaceID.isEmpty {
+            payload["spaceID"] = spaceID
+        }
+
+        broadcaster?.sendEvent(type: "grid.geometry.changed", data: payload)
+        hook?(nextRevision, reason, spaceID)
+        return nextRevision
+    }
+}
+
+// MARK: - Authoritative Snapshot Builder
+
+enum GridGeometrySnapshotBuilder {
+
+    /// Pure deterministic builder using the exact `GridLayout` calculation path
+    /// as `GridApply` (`gap: 0`, current track split ratios, effective cell/layout/settings
+    /// padding, and display offset).
+    static func build(
+        revision: Int,
+        wmState: WindowManagerState,
+        spaces: [String: GridSpaceStateData],
+        layouts: [String: GridLayoutDef],
+        baseSpacing: Double,
+        settingsPadding: GridPadding?,
+        displayOffsets: [String: GridDisplayOffset],
+        borderWindowIDs: [UInt32]
+    ) -> GridGeometrySnapshot {
+        var displaySnapshots: [GridDisplayGeometry] = []
+        displaySnapshots.reserveCapacity(wmState.displays.count)
+
+        for display in wmState.displays {
+            let activeSpaceID = resolveActiveSpaceID(for: display, wmState: wmState)
+            let globalRect = display.frame ?? display.visibleFrame ?? .zero
+            let visibleRect = display.visibleFrame ?? display.frame ?? .zero
+            let scale = Double(display.backingScaleFactor ?? 1.0)
+
+            let spaceState = activeSpaceID.isEmpty ? nil : spaces[activeSpaceID]
+            let layoutID = spaceState?.currentLayoutId ?? ""
+
+            var cellSnapshots: [GridCellGeometry] = []
+            if !layoutID.isEmpty,
+               let layoutDef = layouts[layoutID],
+               !LayoutBoundsPolicy.isDegenerate(visibleRect) {
+                let calculated = GridLayout.calculateLayoutWithRatios(
+                    layout: layoutDef,
+                    screenRect: visibleRect,
+                    gap: 0,
+                    columnRatios: spaceState?.columnRatios,
+                    rowRatios: spaceState?.rowRatios
+                )
+
+                let offset = displayOffsets[display.uuid] ?? GridDisplayOffset()
+
+                cellSnapshots.reserveCapacity(layoutDef.cells.count)
+                for cellDef in layoutDef.cells {
+                    guard let bounds = GridLayout.resolvePaddedCellBounds(
+                        cellID: cellDef.id,
+                        calculatedLayout: calculated,
+                        layout: layoutDef,
+                        baseSpacing: baseSpacing,
+                        settingsPadding: settingsPadding,
+                        displayOffset: offset
+                    ) else {
+                        continue
+                    }
+
+                    let cellState = spaceState?.cells[cellDef.id]
+                    let windowIDs = cellState?.windows ?? []
+                    let focusedWindowID = resolveFocusedWindowID(
+                        cellID: cellDef.id,
+                        cellState: cellState,
+                        spaceState: spaceState
+                    )
+
+                    cellSnapshots.append(GridCellGeometry(
+                        id: cellDef.id,
+                        bounds: GridGeometryRect(bounds),
+                        focusedWindowID: focusedWindowID,
+                        windowIDs: windowIDs
+                    ))
+                }
+            }
+
+            displaySnapshots.append(GridDisplayGeometry(
+                uuid: display.uuid,
+                displayID: display.displayID ?? 0,
+                globalBounds: GridGeometryRect(globalRect),
+                visibleBounds: GridGeometryRect(visibleRect),
+                scale: scale,
+                activeSpaceID: activeSpaceID,
+                layoutID: layoutID,
+                cells: cellSnapshots
+            ))
+        }
+
+        return GridGeometrySnapshot(
+            revision: revision,
+            displays: displaySnapshots,
+            borderWindowIDs: borderWindowIDs
+        )
+    }
+
+    /// Async entry point used by the `grid.geometry.snapshot` RPC handler.
+    static func capture(
+        revision: Int,
+        stateProvider: any StateProvider,
+        gridState: GridState,
+        gridConfig: GridConfig,
+        borderWindowIDs: [UInt32]
+    ) async -> GridGeometrySnapshot {
+        let wmState = await stateProvider.getState()
+
+        // Collect space states for every display's active space
+        var spaceStates: [String: GridSpaceStateData] = [:]
+        var neededLayoutIDs: Set<String> = []
+        for display in wmState.displays {
+            let sid = resolveActiveSpaceID(for: display, wmState: wmState)
+            guard !sid.isEmpty else { continue }
+            if let spaceState = await gridState.getSpaceReadOnly(sid) {
+                spaceStates[sid] = spaceState
+                if !spaceState.currentLayoutId.isEmpty {
+                    neededLayoutIDs.insert(spaceState.currentLayoutId)
+                }
+            }
+        }
+
+        // Batch all MainActor GridConfig reads into a single hop
+        struct ConfigSnapshot: Sendable {
+            let layouts: [String: GridLayoutDef]
+            let baseSpacing: Double
+            let settingsPadding: GridPadding?
+            let displayOffsets: [String: GridDisplayOffset]
+        }
+
+        let displayKeys = wmState.displays.map { ($0.uuid, $0.name ?? "") }
+        let layoutIDList = Array(neededLayoutIDs)
+        let config = await MainActor.run {
+            var layouts: [String: GridLayoutDef] = [:]
+            for lid in layoutIDList {
+                if let def = try? gridConfig.getLayout(id: lid) {
+                    layouts[lid] = def
+                }
+            }
+            var offsets: [String: GridDisplayOffset] = [:]
+            for (uuid, name) in displayKeys {
+                offsets[uuid] = gridConfig.getDisplayOffset(uuid: uuid, name: name)
+            }
+            return ConfigSnapshot(
+                layouts: layouts,
+                baseSpacing: gridConfig.getBaseSpacing(),
+                settingsPadding: gridConfig.getSettingsPadding(),
+                displayOffsets: offsets
+            )
+        }
+
+        return build(
+            revision: revision,
+            wmState: wmState,
+            spaces: spaceStates,
+            layouts: config.layouts,
+            baseSpacing: config.baseSpacing,
+            settingsPadding: config.settingsPadding,
+            displayOffsets: config.displayOffsets,
+            borderWindowIDs: borderWindowIDs
+        )
+    }
+
+    // MARK: - Helpers
+
+    private static func resolveActiveSpaceID(
+        for display: DisplayState,
+        wmState: WindowManagerState
+    ) -> String {
+        if display.currentSpaceID != 0 {
+            return String(display.currentSpaceID)
+        }
+        for (spaceKey, space) in wmState.spaces {
+            if space.displayUUID == display.uuid && space.isActive {
+                return spaceKey
+            }
+        }
+        return ""
+    }
+
+    private static func resolveFocusedWindowID(
+        cellID: String,
+        cellState: GridCellStateData?,
+        spaceState: GridSpaceStateData?
+    ) -> UInt32? {
+        guard let cellState, !cellState.windows.isEmpty else {
+            return nil
+        }
+        if cellState.lastFocusedWid != 0 && cellState.windows.contains(cellState.lastFocusedWid) {
+            return cellState.lastFocusedWid
+        }
+        if cellState.lastFocusedIdx >= 0 && cellState.lastFocusedIdx < cellState.windows.count {
+            return cellState.windows[cellState.lastFocusedIdx]
+        }
+        if let spaceState,
+           spaceState.focusedCell == cellID,
+           spaceState.focusedWindow >= 0,
+           spaceState.focusedWindow < cellState.windows.count {
+            return cellState.windows[spaceState.focusedWindow]
+        }
+        return cellState.windows.first
+    }
+}

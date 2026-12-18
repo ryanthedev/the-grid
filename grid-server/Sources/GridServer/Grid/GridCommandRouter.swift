@@ -45,6 +45,7 @@ class GridCommandRouter {
     private let simpleBorderManager: SimpleBorderManager
     private let gridRecorder: GridRecorder
     private let gridTerminalManager: GridTerminalManager
+    private let geometryNotifier: GridGeometryNotifier?
 
     // Non-nil while a nudge session is active — owns the CGEventTap for that session
     private var nudgeKeyHandler: NudgeKeyHandler?
@@ -81,7 +82,8 @@ class GridCommandRouter {
         gridReconciler: GridReconciler,
         simpleBorderManager: SimpleBorderManager,
         gridRecorder: GridRecorder,
-        gridTerminalManager: GridTerminalManager
+        gridTerminalManager: GridTerminalManager,
+        geometryNotifier: GridGeometryNotifier? = nil
     ) {
         self.gridFocus = gridFocus
         self.gridCellOps = gridCellOps
@@ -97,6 +99,7 @@ class GridCommandRouter {
         self.simpleBorderManager = simpleBorderManager
         self.gridRecorder = gridRecorder
         self.gridTerminalManager = gridTerminalManager
+        self.geometryNotifier = geometryNotifier
 
         // Wire feature modules via their setup() methods
         gridFocus.setup(
@@ -131,8 +134,10 @@ class GridCommandRouter {
             windowController: windowManipulator,
             gridReconciler: gridReconciler,
             simpleBorderManager: simpleBorderManager,
-            gridFocus: gridFocus
+            gridFocus: gridFocus,
+            geometryNotifier: geometryNotifier
         )
+        gridWindowMove.setGeometryNotifier(geometryNotifier)
 
         gridResize.setup(
             gridState: gridState,
@@ -730,6 +735,7 @@ class GridCommandRouter {
                 return .error("space changed; reset aborted")
             }
             await gridState.removeSpace(confirmedSpaceID)
+            geometryNotifier?.notifyGeometryChanged(reason: "state.reset", spaceID: confirmedSpaceID)
             return .ok("reset state for space \(confirmedSpaceID)")
 
         default:

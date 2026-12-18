@@ -71,6 +71,7 @@ class GridWindowMove {
     private weak var stateManager: StateManager?
     private weak var gridFocus: GridFocus?
     private weak var gridApply: GridApply?
+    private weak var geometryNotifier: GridGeometryNotifier?
     private weak var windowManipulator: WindowManipulator?
     private weak var gridReconciler: GridReconciler?
 
@@ -106,6 +107,10 @@ class GridWindowMove {
     // Set gridApply after it's created (circular dependency resolution)
     func setApply(_ apply: GridApply) {
         self.gridApply = apply
+    }
+
+    func setGeometryNotifier(_ notifier: GridGeometryNotifier?) {
+        self.geometryNotifier = notifier
     }
 
     // ============================================================
@@ -354,6 +359,8 @@ class GridWindowMove {
 
         // Release fence after border sync completes
         gridReconciler.releaseFence(windowIDs: fencedIDs)
+
+        geometryNotifier?.notifyGeometryChanged(reason: "window.move", spaceID: spaceID)
 
         // Track for rapid-move detection
         lastMovedWindowID = windowID
@@ -656,6 +663,7 @@ class GridWindowMove {
         }
 
         await applyPlacementsViaAX(placements)
+        geometryNotifier?.notifyGeometryChanged(reason: "window.move", spaceID: spaceID)
     }
 
     // buildCellModesAndRatios: resolve cell modes + split ratios for given cells

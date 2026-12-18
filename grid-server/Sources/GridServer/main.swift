@@ -222,6 +222,8 @@ struct GridServerCommand: ParsableCommand {
                 gridReconciler: gridReconciler
             )
 
+            let geometryNotifier = GridGeometryNotifier(eventBroadcaster: eventBroadcaster)
+
             let commandRouter = GridCommandRouter(
                 gridFocus: gridFocus,
                 gridCellOps: gridCellOps,
@@ -236,7 +238,8 @@ struct GridServerCommand: ParsableCommand {
                 gridReconciler: gridReconciler,
                 simpleBorderManager: simpleBorderManager,
                 gridRecorder: gridRecorder,
-                gridTerminalManager: gridTerminalManager
+                gridTerminalManager: gridTerminalManager,
+                geometryNotifier: geometryNotifier
             )
 
             // Serial command executor (Phase 1 serialization seam). Wraps the router
@@ -249,7 +252,8 @@ struct GridServerCommand: ParsableCommand {
                 executor: commandExecutor,
                 gridState: gridState,
                 gridConfig: gridConfig,
-                stateManager: StateManager.shared
+                stateManager: StateManager.shared,
+                geometryNotifier: geometryNotifier
             )
 
             // #49: registration is complete — grid.* methods no longer 404 in

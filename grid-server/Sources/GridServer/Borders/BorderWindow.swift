@@ -122,6 +122,10 @@ class BorderWindow {
     /// Animation controller for effects
     private var animator: BorderAnimator?
 
+    /// Test-only flag: synthetic BorderWindow created without SkyLight backing.
+    /// When true, destroy() resets state without invoking SLSReleaseWindow/hide().
+    private var isSyntheticForTesting: Bool = false
+
     /// Get current style info for debugging/querying
     var styleInfo: (color: [CGFloat], width: CGFloat, isVisible: Bool)? {
         guard let style = currentStyle else { return nil }
@@ -140,6 +144,15 @@ class BorderWindow {
         self.connectionID = connectionID
         self.targetWindowID = targetWindowID
         JSONLogger.shared.log("bdr.init", data: ["targetID": targetWindowID])
+    }
+
+    /// Test-only factory: creates a BorderWindow with a synthetic overlay windowID
+    /// without invoking SkyLight APIs.
+    static func _test_make(windowID: UInt32, targetWindowID: UInt32) -> BorderWindow {
+        let border = BorderWindow(connectionID: 0, targetWindowID: targetWindowID)
+        border.windowID = windowID
+        border.isSyntheticForTesting = true
+        return border
     }
 
     deinit {
@@ -251,6 +264,12 @@ class BorderWindow {
         ])
 
         guard windowID != 0 else { return }
+
+        if isSyntheticForTesting {
+            windowID = 0
+            isVisible = false
+            return
+        }
 
         // Stop any animation
         animator?.stop()

@@ -175,6 +175,8 @@ struct AnyCodable: Codable {
             try container.encode(dict.mapValues { AnyCodable($0) })
         case _ where value is NSNull:
             try container.encodeNil()
+        case Optional<Any>.none:
+            try container.encodeNil()
         default:
             // Try to encode complex Codable types by round-tripping through JSON
             // This converts complex structs into AnyCodable's internal tree of simple types

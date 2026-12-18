@@ -509,18 +509,14 @@ enum GridLayout {
         var placements: [GridWindowPlacement] = []
 
         for (cellID, windowIDs) in assignments {
-            guard var cellBounds = calculatedLayout.cellBounds[cellID] else {
-                continue
-            }
-
-            // Apply padding inset (cell -> layout -> settings hierarchy)
-            if let padding = getEffectivePadding(
-                layout: layout,
+            guard let cellBounds = resolvePaddedCellBounds(
                 cellID: cellID,
+                calculatedLayout: calculatedLayout,
+                layout: layout,
+                baseSpacing: baseSpacing,
                 settingsPadding: settingsPadding
-            ) {
-                let resolved = padding.resolve(baseSpacing: baseSpacing)
-                cellBounds = applyPaddingInset(bounds: cellBounds, padding: resolved)
+            ) else {
+                continue
             }
 
             // Determine stack mode (cellModes override -> defaultMode)
@@ -566,6 +562,37 @@ enum GridLayout {
         }
 
         return placements
+    }
+
+    /// Resolve a cell's final padded bounds using the exact padding hierarchy
+    /// and display offset path used by `GridApply`.
+    static func resolvePaddedCellBounds(
+        cellID: String,
+        calculatedLayout: GridCalculatedLayout,
+        layout: GridLayoutDef,
+        baseSpacing: Double,
+        settingsPadding: GridPadding?,
+        displayOffset: GridDisplayOffset = GridDisplayOffset()
+    ) -> CGRect? {
+        guard var cellBounds = calculatedLayout.cellBounds[cellID] else {
+            return nil
+        }
+
+        // Apply padding inset (cell -> layout -> settings hierarchy)
+        if let padding = getEffectivePadding(
+            layout: layout,
+            cellID: cellID,
+            settingsPadding: settingsPadding
+        ) {
+            let resolved = padding.resolve(baseSpacing: baseSpacing)
+            cellBounds = applyPaddingInset(bounds: cellBounds, padding: resolved)
+        }
+
+        if displayOffset.x != 0 || displayOffset.y != 0 {
+            cellBounds = cellBounds.offsetBy(dx: displayOffset.x, dy: displayOffset.y)
+        }
+
+        return cellBounds
     }
 
     // MARK: - Effective Padding/Spacing Resolution

@@ -494,6 +494,67 @@ class SimpleBorderManager: @unchecked Sendable {
 
     // MARK: - Query Methods
 
+    /// Pure helper to collect active border window IDs (active + inactive),
+    /// excluding zero/uninitialized IDs, deduplicated and sorted for stability.
+    static func collectBorderWindowIDs(
+        activeWindowID: UInt32?,
+        inactiveWindowIDs: [UInt32]
+    ) -> [UInt32] {
+        var ids = Set<UInt32>()
+        if let active = activeWindowID, active != 0 {
+            ids.insert(active)
+        }
+        for wid in inactiveWindowIDs where wid != 0 {
+            ids.insert(wid)
+        }
+        return ids.sorted()
+    }
+
+    /// Collect all active border overlay window IDs so external capture clients
+    /// (e.g. grid-studio) can exclude theGrid borders from ScreenCaptureKit.
+    func activeBorderWindowIDs() async -> [UInt32] {
+        return await withCheckedContinuation { (continuation: CheckedContinuation<[UInt32], Never>) in
+            DispatchQueue.main.async { [weak self] in
+                let result = self?.activeBorderWindowIDsImpl() ?? []
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    private func activeBorderWindowIDsImpl() -> [UInt32] {
+        Self.collectBorderWindowIDs(
+            activeWindowID: activeBorder?.windowID,
+            inactiveWindowIDs: inactiveBorders.values.map { $0.windowID }
+        )
+    }
+
+    /// Test-only helper to install synthetic BorderWindow instances on the main queue.
+    func _test_setSyntheticBorders(
+        active: (windowID: UInt32, targetWindowID: UInt32)?,
+        inactive: [(windowID: UInt32, targetWindowID: UInt32)]
+    ) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else {
+                    continuation.resume()
+                    return
+                }
+                self.activeBorder = active.map {
+                    BorderWindow._test_make(windowID: $0.windowID, targetWindowID: $0.targetWindowID)
+                }
+                var map: [UInt32: BorderWindow] = [:]
+                for entry in inactive {
+                    map[entry.targetWindowID] = BorderWindow._test_make(
+                        windowID: entry.windowID,
+                        targetWindowID: entry.targetWindowID
+                    )
+                }
+                self.inactiveBorders = map
+                continuation.resume()
+            }
+        }
+    }
+
     /// Query border info for a specific window (async — finding #55 fix).
     ///
     /// The old implementation used DispatchQueue.main.sync which would deadlock if the

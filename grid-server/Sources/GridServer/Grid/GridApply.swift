@@ -47,6 +47,7 @@ class GridApply {
     private weak var gridReconciler: GridReconciler?
     private weak var simpleBorderManager: SimpleBorderManager?
     private weak var gridFocus: GridFocus?
+    private weak var geometryNotifier: GridGeometryNotifier?
 
     init() {}
 
@@ -57,7 +58,8 @@ class GridApply {
         windowController: any WindowController,
         gridReconciler: GridReconciler,
         simpleBorderManager: SimpleBorderManager,
-        gridFocus: GridFocus
+        gridFocus: GridFocus,
+        geometryNotifier: GridGeometryNotifier? = nil
     ) {
         self.gridState = gridState
         self.gridConfig = gridConfig
@@ -66,7 +68,12 @@ class GridApply {
         self.gridReconciler = gridReconciler
         self.simpleBorderManager = simpleBorderManager
         self.gridFocus = gridFocus
+        self.geometryNotifier = geometryNotifier
         jlog("apply.init")
+    }
+
+    func setGeometryNotifier(_ notifier: GridGeometryNotifier?) {
+        self.geometryNotifier = notifier
     }
 
     // ============================================================
@@ -316,6 +323,9 @@ class GridApply {
         // 14. Sync borders (explicit space/display -- not generic "current space")
         await gridReconciler?.syncBordersForSpace(spaceID, displayUUID: displayUUID)
 
+        // 15. Notify capture/studio clients that authoritative geometry changed
+        geometryNotifier?.notifyGeometryChanged(reason: "layout.apply", spaceID: spaceID)
+
         jlog("layout.apply.done", data: ["lid": layoutID, "placements": placements.count])
     }
 
@@ -449,6 +459,9 @@ class GridApply {
 
         // 10. Sync borders
         await gridReconciler?.syncBordersForSpace(spaceID, displayUUID: displayUUID)
+
+        // 11. Notify capture/studio clients that cell geometry changed
+        geometryNotifier?.notifyGeometryChanged(reason: "cell.layout", spaceID: spaceID)
     }
 
     // ============================================================
