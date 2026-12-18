@@ -3,23 +3,52 @@ import Logging
 
 /// Unix domain socket server that handles multiple client connections
 class SocketServer {
+    /// Default maximum buffered bytes per client before closing on overflow (16 MB).
+    static let defaultMaxClientBufferBytes = 16 * 1024 * 1024
+    /// Default SO_SNDTIMEO on accepted client sockets so a stalled reader cannot
+    /// block writes indefinitely.
+    static let defaultSendTimeout: TimeInterval = 5.0
+
+    /// Per-client connection record. Each connection gets its own monotonic
+    /// generation and serial write queue so:
+    /// - #46: concurrent writers to the SAME client fd never interleave JSONL frames.
+    /// - Stalled writes to one client never block RPC replies or closes on other clients.
+    /// - A closed-and-reused fd number never receives a stale client's reply.
+    private struct ClientConnection {
+        let fd: Int32
+        let generation: UInt64
+        let writeQueue: DispatchQueue
+    }
+
     private let socketPath: String
+    private let maxClientBufferBytes: Int
+    private let sendTimeout: TimeInterval
+
+    private let stateLock = NSLock()
     private var serverSocket: Int32?
-    private var isRunning = false
-    private var clientSockets: Set<Int32> = []
+    private var _isRunning = false
+    private var clientSockets: [Int32: ClientConnection] = [:]
+    private var nextGeneration: UInt64 = 1
+
     private let clientQueue = DispatchQueue(label: "com.thegrid.client", attributes: .concurrent)
-    private let socketQueue = DispatchQueue(label: "com.thegrid.socket")
-    // #46: a single serial queue funnels EVERY write (request replies AND event
-    // broadcasts) so two send() calls for the same client fd cannot interleave
-    // bytes of two JSONL frames. The full-write loop below handles partial
-    // writes; this queue handles concurrency between writers.
-    private let writeQueue = DispatchQueue(label: "com.thegrid.socket.write")
 
     weak var messageHandler: MessageHandler?
     weak var eventBroadcaster: EventBroadcaster?
 
-    init(socketPath: String, logger: Logger? = nil) {
+    /// Thread-safe running state.
+    var isRunning: Bool {
+        stateLock.withLock { _isRunning }
+    }
+
+    init(
+        socketPath: String,
+        logger: Logger? = nil,
+        maxClientBufferBytes: Int = SocketServer.defaultMaxClientBufferBytes,
+        sendTimeout: TimeInterval = SocketServer.defaultSendTimeout
+    ) {
         self.socketPath = socketPath
+        self.maxClientBufferBytes = maxClientBufferBytes
+        self.sendTimeout = sendTimeout
     }
 
     /// Start the socket server
@@ -32,17 +61,21 @@ class SocketServer {
         guard sock >= 0 else {
             throw SocketError.socketCreationFailed(errno)
         }
-        serverSocket = sock
 
         // Set socket options
         var reuseAddr: Int32 = 1
         setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuseAddr, socklen_t(MemoryLayout<Int32>.size))
+        // Inherit SO_NOSIGPIPE on accepted sockets so even a client that disconnects
+        // before accept() returns (where setsockopt on the accepted fd fails with EINVAL)
+        // cannot raise SIGPIPE on send().
+        SocketServer.setNoSigPipe(sock)
 
         // Bind socket
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
 
         guard socketPath.utf8.count < MemoryLayout.size(ofValue: addr.sun_path) else {
+            close(sock)
             throw SocketError.socketPathTooLong
         }
 
@@ -59,41 +92,57 @@ class SocketServer {
         }
 
         guard bindResult >= 0 else {
-            throw SocketError.bindFailed(errno)
+            let err = errno
+            close(sock)
+            throw SocketError.bindFailed(err)
         }
 
         // Listen (backlog=128 to handle parallel client connections)
         guard listen(sock, 128) >= 0 else {
-            throw SocketError.listenFailed(errno)
+            let err = errno
+            close(sock)
+            throw SocketError.listenFailed(err)
         }
 
-        isRunning = true
+        stateLock.withLock {
+            serverSocket = sock
+            _isRunning = true
+        }
         Task {
             JSONLogger.shared.log("sock.start", data: ["path": socketPath])
         }
 
         // Accept connections on background queue
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.acceptConnections()
+            self?.acceptConnections(serverSocket: sock)
         }
     }
 
     /// Stop the socket server
     func stop() {
-        isRunning = false
-
-        // Close all client sockets
-        socketQueue.sync {
-            for clientSocket in clientSockets {
-                close(clientSocket)
-            }
+        let (connectionsToClose, listenSocket): ([ClientConnection], Int32?) = stateLock.withLock {
+            _isRunning = false
+            let conns = Array(clientSockets.values)
             clientSockets.removeAll()
+            let sock = serverSocket
+            serverSocket = nil
+            return (conns, sock)
         }
 
-        // Close server socket
-        if let sock = serverSocket {
+        // Close server socket first to unblock accept()
+        if let sock = listenSocket {
+            _ = shutdown(sock, SHUT_RDWR)
             close(sock)
-            serverSocket = nil
+        }
+
+        // Unblock any in-flight send()/recv(), drain per-client write queues,
+        // and then close each fd once (already removed from clientSockets).
+        for conn in connectionsToClose {
+            _ = shutdown(conn.fd, SHUT_RDWR)
+        }
+        for conn in connectionsToClose {
+            conn.writeQueue.sync {}
+            close(conn.fd)
         }
 
         cleanupSocket()
@@ -102,10 +151,27 @@ class SocketServer {
         }
     }
 
-    /// Accept incoming connections
-    private func acceptConnections() {
-        guard let sock = serverSocket else { return }
+    /// Remove a client fd from `clientSockets` synchronously under lock BEFORE
+    /// closing it, then drain its write queue after `shutdown()` so no in-flight
+    /// write can hit a closed-and-reused fd.
+    private func closeClientSocket(_ fd: Int32, expectedGeneration: UInt64? = nil) {
+        let removed: ClientConnection? = stateLock.withLock {
+            guard let existing = clientSockets[fd] else { return nil }
+            if let expectedGeneration, existing.generation != expectedGeneration {
+                return nil
+            }
+            clientSockets.removeValue(forKey: fd)
+            return existing
+        }
+        guard let conn = removed else { return }
 
+        _ = shutdown(conn.fd, SHUT_RDWR)
+        conn.writeQueue.sync {}
+        close(conn.fd)
+    }
+
+    /// Accept incoming connections
+    private func acceptConnections(serverSocket sock: Int32) {
         while isRunning {
             var clientAddr = sockaddr_un()
             var clientAddrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
@@ -117,9 +183,14 @@ class SocketServer {
             }
 
             guard clientSocket >= 0 else {
+                let err = errno
                 if isRunning {
+                    if err == EINTR { continue }
                     Task {
-                        JSONLogger.shared.log("sock.err", data: ["op": "accept", "errno": errno])
+                        JSONLogger.shared.log("sock.err", data: ["op": "accept", "errno": Int(err)])
+                    }
+                    if err == EBADF || err == EINVAL {
+                        break
                     }
                 }
                 continue
@@ -137,32 +208,52 @@ class SocketServer {
             // #1: SO_NOSIGPIPE on the accepted socket. macOS has no MSG_NOSIGNAL,
             // so without this a write to a client that hung up raises SIGPIPE.
             // With it, send() returns -1/EPIPE which the sock.err branch handles
-            // and the server stays alive.
-            SocketServer.setNoSigPipe(clientSocket)
+            // and the server stays alive. If setsockopt fails (e.g. EINVAL because
+            // the peer closed before accept() returned), drop the dead socket now.
+            guard SocketServer.setNoSigPipe(clientSocket) else {
+                close(clientSocket)
+                continue
+            }
+
+            // Bound blocking send() calls so a stalled reader cannot wedge writes.
+            SocketServer.setSendTimeout(clientSocket, timeout: sendTimeout)
+
+            // Register synchronously under lock before spawning handleClient so
+            // immediate replies/broadcasts always observe the live connection.
+            let generation: UInt64? = stateLock.withLock {
+                guard _isRunning else { return nil }
+                let gen = nextGeneration
+                nextGeneration &+= 1
+                let conn = ClientConnection(
+                    fd: clientSocket,
+                    generation: gen,
+                    writeQueue: DispatchQueue(label: "com.thegrid.socket.write.\(clientSocket).\(gen)")
+                )
+                clientSockets[clientSocket] = conn
+                return gen
+            }
+
+            guard let generation else {
+                close(clientSocket)
+                break
+            }
 
             // Log client connect event
             Task {
                 JSONLogger.shared.log("sock.connect", data: ["cid": clientSocket])
             }
 
-            socketQueue.async(flags: .barrier) { [weak self] in
-                self?.clientSockets.insert(clientSocket)
-            }
-
             // Handle client on separate queue
             clientQueue.async { [weak self] in
-                self?.handleClient(socket: clientSocket)
+                self?.handleClient(socket: clientSocket, generation: generation)
             }
         }
     }
 
     /// Handle communication with a single client
-    private func handleClient(socket: Int32) {
+    private func handleClient(socket: Int32, generation: UInt64) {
         defer {
-            close(socket)
-            socketQueue.async(flags: .barrier) { [weak self] in
-                self?.clientSockets.remove(socket)
-            }
+            closeClientSocket(socket, expectedGeneration: generation)
 
             // Log client disconnect event
             Task {
@@ -177,8 +268,29 @@ class SocketServer {
             var chunk = [UInt8](repeating: 0, count: readSize)
             let bytesRead = recv(socket, &chunk, readSize, 0)
 
-            if bytesRead <= 0 {
-                // Connection closed or error
+            if bytesRead < 0 {
+                if errno == EINTR && isRunning {
+                    continue
+                }
+                break
+            }
+            if bytesRead == 0 {
+                // Connection closed
+                break
+            }
+
+            if buffer.count + bytesRead > maxClientBufferBytes {
+                let totalBytes = buffer.count + bytesRead
+                let limit = maxClientBufferBytes
+                Task {
+                    JSONLogger.shared.log("sock.err", data: [
+                        "op": "recv",
+                        "socket": socket,
+                        "reason": "buffer_overflow",
+                        "bytes": totalBytes,
+                        "limit": limit
+                    ])
+                }
                 break
             }
 
@@ -190,14 +302,14 @@ class SocketServer {
                 buffer.removeSubrange(...newlineIndex)
 
                 if !messageData.isEmpty {
-                    processMessage(data: messageData, clientSocket: socket)
+                    processMessage(data: messageData, clientSocket: socket, generation: generation)
                 }
             }
         }
     }
 
     /// Process a received message
-    private func processMessage(data: Data, clientSocket: Int32) {
+    private func processMessage(data: Data, clientSocket: Int32, generation: UInt64) {
         do {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
@@ -206,7 +318,7 @@ class SocketServer {
             switch message.type {
             case .request:
                 if let request = message.request {
-                    handleRequest(request, clientSocket: clientSocket)
+                    handleRequest(request, clientSocket: clientSocket, generation: generation)
                 }
             case .event:
                 // Clients can send events too (for future use)
@@ -229,37 +341,52 @@ class SocketServer {
                 id: "unknown",
                 error: ErrorInfo(code: -32700, message: "Parse error: \(error.localizedDescription)")
             )
-            sendMessage(Message(response: errorResponse), to: clientSocket)
+            sendMessage(Message(response: errorResponse), to: clientSocket, expectedGeneration: generation)
         }
     }
 
     /// Handle a request from a client
-    private func handleRequest(_ request: Request, clientSocket: Int32) {
+    private func handleRequest(_ request: Request, clientSocket: Int32, generation: UInt64) {
         guard let handler = messageHandler else {
             let errorResponse = Response(
                 id: request.id,
                 error: ErrorInfo(code: -32603, message: "Internal error: No message handler")
             )
-            sendMessage(Message(response: errorResponse), to: clientSocket)
+            sendMessage(Message(response: errorResponse), to: clientSocket, expectedGeneration: generation)
             return
         }
 
         handler.handle(request: request) { [weak self] response in
-            self?.sendMessage(Message(response: response), to: clientSocket)
+            self?.sendMessage(Message(response: response), to: clientSocket, expectedGeneration: generation)
         }
     }
 
     /// Enable SO_NOSIGPIPE on a socket fd so a write to a hung-up peer returns
     /// EPIPE instead of raising a fatal SIGPIPE (#1).
-    static func setNoSigPipe(_ fd: Int32) {
+    /// Returns true if setsockopt succeeded.
+    @discardableResult
+    static func setNoSigPipe(_ fd: Int32) -> Bool {
         var on: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0
     }
 
-    /// Send a message to a specific client. Serialized per-server through
+    /// Set SO_SNDTIMEO on a socket fd so a stalled peer cannot block send() forever.
+    static func setSendTimeout(_ fd: Int32, timeout: TimeInterval) {
+        let clamped = max(0.001, timeout)
+        let sec = Int(clamped)
+        let usec = Int32((clamped - Double(sec)) * 1_000_000)
+        var tv = timeval(tv_sec: sec, tv_usec: usec)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    /// Send a message to a specific client. Serialized per-client through
     /// writeQueue (#46) so frames cannot interleave, and written via a
     /// full-write loop so a partial send() never truncates a JSONL frame.
     func sendMessage(_ message: Message, to socket: Int32) {
+        sendMessage(message, to: socket, expectedGeneration: nil)
+    }
+
+    private func sendMessage(_ message: Message, to socket: Int32, expectedGeneration: UInt64?) {
         let bytes: [UInt8]
         do {
             let encoder = JSONEncoder()
@@ -274,10 +401,26 @@ class SocketServer {
             return
         }
 
-        // Serialize all writes to all client fds. The loop below is the only
-        // place send() is called, so frames are written atomically per message.
-        writeQueue.sync {
-            let result = FullWrite.writeAll(bytes) { ptr, len in
+        let conn: ClientConnection? = stateLock.withLock {
+            guard let existing = clientSockets[socket] else { return nil }
+            if let expectedGeneration, existing.generation != expectedGeneration {
+                return nil
+            }
+            return existing
+        }
+        guard let conn else { return }
+
+        // Serialize all writes for this client fd. Re-check membership and
+        // generation under lock right before writing so a closed-and-reused fd
+        // never receives a stale client's frame.
+        conn.writeQueue.sync {
+            let isLive: Bool = stateLock.withLock {
+                guard let current = clientSockets[socket] else { return false }
+                return current.generation == conn.generation
+            }
+            guard isLive else { return }
+
+            let result = FullWrite.writeAll(bytes, retryOnWouldBlock: false) { ptr, len in
                 let n = send(socket, ptr, len, 0)
                 return (n, errno)
             }
@@ -298,19 +441,22 @@ class SocketServer {
         }
     }
 
-    /// Broadcast a message to all connected clients
+    /// Broadcast a message to all connected clients.
+    /// Snapshots `clientSockets` before iterating so a stalled reader cannot
+    /// hold the socket lock or block other clients' RPC replies.
     func broadcast(_ message: Message) {
-        socketQueue.sync {
-            for socket in clientSockets {
-                sendMessage(message, to: socket)
-            }
+        let snapshot: [ClientConnection] = stateLock.withLock {
+            Array(clientSockets.values)
+        }
+        for conn in snapshot {
+            sendMessage(message, to: conn.fd, expectedGeneration: conn.generation)
         }
     }
 
     /// Get all connected client sockets
     func getClientSockets() -> [Int32] {
-        return socketQueue.sync {
-            Array(clientSockets)
+        return stateLock.withLock {
+            Array(clientSockets.keys)
         }
     }
 

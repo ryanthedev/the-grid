@@ -41,8 +41,13 @@ enum FullWrite {
     /// Write every byte in `bytes`, looping on partial writes and retryable
     /// errors. `send(buf, len)` returns bytes sent (>=0) or -1 with `errnoValue`
     /// set; the closure returns (result, errno).
+    ///
+    /// Pass `retryOnWouldBlock: false` on blocking sockets with `SO_SNDTIMEO`
+    /// set, where `EAGAIN`/`EWOULDBLOCK` indicates a send timeout rather than
+    /// a transient non-blocking retry.
     static func writeAll(
         _ bytes: [UInt8],
+        retryOnWouldBlock: Bool = true,
         send: (UnsafeRawPointer, Int) -> (Int, Int32)
     ) -> WriteResult {
         var offset = 0
@@ -62,9 +67,16 @@ enum FullWrite {
                 }
                 // sent < 0 — inspect errno.
                 switch err {
-                case EINTR, EAGAIN:
-                    // Retryable: try again.
+                case EINTR:
+                    // Retryable: interrupted by signal.
                     continue
+                case EAGAIN:
+                    // On Darwin, EWOULDBLOCK == EAGAIN. On a blocking socket
+                    // with SO_SNDTIMEO, EAGAIN means the send timed out.
+                    if retryOnWouldBlock {
+                        continue
+                    }
+                    return .failed(err)
                 case EPIPE, ECONNRESET, ENOTCONN, EBADF:
                     return .disconnected
                 default:
