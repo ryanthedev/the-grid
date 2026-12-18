@@ -829,33 +829,9 @@ final class GridConfig {
             appRules = []
         }
 
-        // Append built-in rules that aren't overridden by user config
-        appendBuiltinAppRules()
-
         // classifyWindow is a free function called from the reconciler and
         // apply paths, which have no config handle; publish the tile set to it.
         TileOverrides.set(Set(appRules.filter { $0.tile }.map { $0.app }))
-    }
-
-    // Built-in app rules appended after user config parsing.
-    // User rules take precedence: if a rule with the same `app` already exists, the builtin is skipped.
-    private func appendBuiltinAppRules() {
-        let builtinRules: [GridAppRule] = [
-            GridAppRule(
-                app: "com.thegrid.notify",
-                preferredCell: "notify",
-                float: false,
-                locked: true,
-                preferredStackMode: nil
-            ),
-        ]
-
-        let existingApps = Set(appRules.map { $0.app })
-        for builtin in builtinRules {
-            if !existingApps.contains(builtin.app) {
-                appRules.append(builtin)
-            }
-        }
     }
 
     private func parseServerFields(from dict: [String: Any]) {

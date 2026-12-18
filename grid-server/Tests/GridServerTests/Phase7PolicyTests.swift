@@ -158,45 +158,4 @@ final class Phase7PolicyTests: XCTestCase {
         XCTAssertEqual(AppMatchPolicy.resolveKey(keys, bundleID: "com.other.app", name: "Legacy"), "Legacy")
         XCTAssertNil(AppMatchPolicy.resolveKey(keys, bundleID: "com.other.app", name: "Other"))
     }
-
-    // MARK: - DW-7.13 (#22) notify action → notification mapping
-
-    func test_DW_7_13_notify_action_to_notification_mapping() {
-        // Distinct actions must map to distinct notification names — NOT all toggle.
-        XCTAssertEqual(NotifyActionPolicy.notificationName(forAction: "show"), "com.thegrid.notify.show")
-        XCTAssertEqual(NotifyActionPolicy.notificationName(forAction: "hide"), "com.thegrid.notify.hide")
-        XCTAssertEqual(NotifyActionPolicy.notificationName(forAction: "toggle"), "com.thegrid.notify.toggle")
-        XCTAssertEqual(NotifyActionPolicy.notificationName(forAction: "push"), "com.thegrid.notify.push")
-        XCTAssertEqual(NotifyActionPolicy.notificationName(forAction: "dismiss"), "com.thegrid.notify.dismiss")
-
-        // show/hide/push/dismiss are all distinct from each other and from toggle.
-        let names = Set(["show", "hide", "push", "dismiss"].map(NotifyActionPolicy.notificationName(forAction:)))
-        XCTAssertEqual(names.count, 4, "actions must not collapse to one notification")
-        XCTAssertFalse(names.contains("com.thegrid.notify.toggle"))
-    }
-
-    func test_DW_7_13_buildcommand_forwards_notify_params() {
-        // payloadFlags is what buildCommand uses to forward notify params (the
-        // #22 bug dropped these entirely). title/body/priority must be emitted.
-        let params: [String: String] = ["title": "Build done", "body": "All green", "priority": "high"]
-        let flags = NotifyActionPolicy.payloadFlags(lookup: { params[$0] }, purge: true)
-        XCTAssertTrue(flags.contains("--title"))
-        XCTAssertTrue(flags.contains("\"Build done\""))
-        XCTAssertTrue(flags.contains("--body"))
-        XCTAssertTrue(flags.contains("\"All green\""))
-        XCTAssertTrue(flags.contains("--priority"))
-        XCTAssertTrue(flags.contains("--purge"))
-    }
-
-    func test_DW_7_13_payload_flags_omit_absent_params() {
-        let flags = NotifyActionPolicy.payloadFlags(lookup: { _ in nil }, purge: false)
-        XCTAssertTrue(flags.isEmpty, "no params → no flags forwarded")
-    }
-
-    func test_DW_7_13_payload_actions_flagged() {
-        XCTAssertTrue(NotifyActionPolicy.carriesPayload("push"))
-        XCTAssertTrue(NotifyActionPolicy.carriesPayload("dismiss"))
-        XCTAssertFalse(NotifyActionPolicy.carriesPayload("toggle"))
-        XCTAssertFalse(NotifyActionPolicy.carriesPayload("show"))
-    }
 }

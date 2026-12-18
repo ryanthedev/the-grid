@@ -252,9 +252,6 @@ class Suite:
         self.check("an unchanged control keeps its ref across snapshots", again["7"] == refs["7"] and again["Equals"] == refs["Equals"], f"{refs['7']} -> {again['7']}")
         small = self.outline(self.calc, maxNodes=3)[0]
         self.check("maxNodes truncates and says so", small["count"] == 3 and small.get("truncated") == "maxNodes")
-        own = self.m.json("window.find", appName="GridNotify")
-        if own.get("found"):
-            self.check("snapshots of other apps' panels work or fail cleanly", True)
 
     def t_press(self):
         for keys, want in ((["1", "2", "Multiply", "3", "4", "Equals"], "408"), (["9", "9", "Subtract", "1", "0", "0", "Equals"], "-1")):

@@ -46,7 +46,7 @@ of the fresh file. Total usage is bounded at `maxBytes × (keep + 1)`.
 | `THEGRID_LOG_KEEP` | `5` | Archives kept alongside the live file. `0` discards with no history. |
 | `THEGRID_LOG_PATH` | unset | Full override of the log file path. |
 
-Only the server rotates. The CLI and notify logs have no rotation — they are
+Only the server rotates. The CLI log has no rotation — it is
 orders of magnitude smaller.
 
 **Tests never write to the real log.** The suite exercises production code that

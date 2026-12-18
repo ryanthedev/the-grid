@@ -207,8 +207,6 @@ class GridCommandRouter {
                 return try await handleRecord(parsed)
             case "terminal":
                 return await gridTerminalManager.toggle()
-            case "notify":
-                return await handleNotify(parsed)
             case "nudge":
                 // Suppression managed via beginAction/endAction inside handleNudge --
                 // enter starts the session, exit ends it. No executeAction wrapper here.
@@ -972,91 +970,6 @@ class GridCommandRouter {
         default:
             return .error("unknown nudge action: \(cmd.action)")
         }
-    }
-
-    // ============================================================
-    // PRIVATE: handleNotify
-    // ============================================================
-
-    /// Bundle ID for GridNotify standalone app.
-    private static let notifyBundleID = "com.thegrid.notify"
-
-    private func handleNotify(_ cmd: ParsedCommand) async -> CommandResult {
-        let isRunning = NSWorkspace.shared.runningApplications.contains {
-            $0.bundleIdentifier == Self.notifyBundleID
-        }
-
-        if !isRunning {
-            // Find GridNotify.app as a sibling of GridServer.app.
-            // Layout: <prefix>/GridServer.app/Contents/MacOS/grid-server
-            //         <prefix>/GridNotify.app/
-            guard let serverExec = Bundle.main.executableURL else {
-                return .error("cannot resolve server executable path")
-            }
-            // Walk up from .../GridServer.app/Contents/MacOS/grid-server to <prefix>
-            let prefix = serverExec
-                .deletingLastPathComponent()  // grid-server -> MacOS/
-                .deletingLastPathComponent()  // MacOS/      -> Contents/
-                .deletingLastPathComponent()  // Contents/   -> GridServer.app/
-                .deletingLastPathComponent()  // GridServer.app/ -> <prefix>
-            let notifyAppURL = prefix.appendingPathComponent("GridNotify.app")
-
-            guard FileManager.default.fileExists(atPath: notifyAppURL.path) else {
-                jlog("notify.err", msg: "GridNotify.app not found", data: ["path": notifyAppURL.path])
-                return .error("GridNotify.app not found at \(notifyAppURL.path)")
-            }
-
-            jlog("notify.launch", data: ["path": notifyAppURL.path])
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            do {
-                try await NSWorkspace.shared.openApplication(at: notifyAppURL, configuration: config)
-            } catch {
-                jlog("notify.err", msg: "failed to launch GridNotify", data: ["err": "\(error)"])
-                return .error("failed to launch GridNotify: \(error.localizedDescription)")
-            }
-
-            // Give it a moment to register for distributed notifications
-            try? await Task.sleep(nanoseconds: 500_000_000)
-
-            // App already shows its window on launch — no toggle needed
-            return .ok("launched")
-        }
-
-        // #22: dispatch on the action instead of collapsing everything to a
-        // toggle. show/hide/toggle drive panel visibility; push/dismiss/clear/
-        // assign carry a payload forwarded as userInfo. Each action posts a
-        // DISTINCT distributed notification so the GridNotify app can handle
-        // them differently (consuming side is a GridNotify concern).
-        let action = cmd.action.isEmpty ? "toggle" : cmd.action
-        let notificationName = NotifyActionPolicy.notificationName(forAction: action)
-
-        var userInfo: [String: String]? = nil
-        if NotifyActionPolicy.carriesPayload(action) {
-            var payload: [String: String] = [:]
-            for key in NotifyActionPolicy.forwardableParams {
-                if let v = cmd.flagValues[key] {
-                    payload[key] = v
-                }
-            }
-            // `dismiss <id>` / `assign <cell>` may arrive positionally.
-            if payload["id"] == nil, action == "dismiss", let first = cmd.args.first {
-                payload["id"] = first
-            }
-            if payload["cell"] == nil, action == "assign", let first = cmd.args.first {
-                payload["cell"] = first
-            }
-            userInfo = payload.isEmpty ? nil : payload
-        }
-
-        jlog("grid.rpc.dispatch", data: ["cmd": "@notify \(action)", "name": notificationName])
-        DistributedNotificationCenter.default().postNotificationName(
-            NSNotification.Name(notificationName),
-            object: nil,
-            userInfo: userInfo,
-            deliverImmediately: true
-        )
-        return .ok(action)
     }
 
     private func parseRecordingTarget(action: String, args: [String]) -> RecordingTarget {

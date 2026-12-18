@@ -156,7 +156,6 @@ final class EventAllowlistTests: XCTestCase {
         "ui.err", "ui.ok",
         "mouse.down", "mouse.drag", "mouse.init", "mouse.start", "mouse.stop",
         "msg.err", "msg.handle", "msg.register",
-        "notify.err", "notify.launch",
         "nudge.enter", "nudge.err.tap", "nudge.exit",
         "nudge.init", "nudge.move", "nudge.resize",
         "nudge.start", "nudge.stop", "nudge.timeout.reenable",

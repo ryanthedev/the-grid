@@ -1246,33 +1246,6 @@ completion(Response(id: request.id, result: AnyCodable(["success": true])))
                 }
             }
 
-            // #22: forward @notify payload params as value flags so handleNotify
-            // (and the GridNotify app via userInfo) receive title/body/etc. These
-            // were silently dropped before, collapsing push/dismiss to a toggle.
-            if domain == "notify" {
-                let purge = (params["purge"]?.value as? Bool) ?? false
-                parts.append(contentsOf: NotifyActionPolicy.payloadFlags(
-                    lookup: { params[$0]?.value as? String },
-                    purge: purge
-                ))
-            }
-
-            // Strategy and space as value flags (notify never uses these).
-            if domain != "notify" {
-                if let strategy = params["strategy"]?.value as? String {
-                    parts.append("--strategy")
-                    parts.append(strategy)
-                }
-                if let space = params["space"]?.value as? String {
-                    parts.append("--space")
-                    parts.append(space)
-                }
-                if let display = params["display"]?.value as? String {
-                    parts.append("--display")
-                    parts.append(display)
-                }
-            }
-
             return parts.joined(separator: " ")
         }
 
@@ -1712,63 +1685,6 @@ completion(Response(id: request.id, result: AnyCodable(["success": true])))
         register(method: "grid.terminal") { request, completion in
             let cmd = "@terminal"
             dispatchAndRespond(request, commandString: cmd, completion: completion)
-        }
-
-        // grid.notify.show -- { cell?: string }
-        register(method: "grid.notify.show") { request, completion in
-            let cmd = buildCommand(domain: "notify", action: "show", params: request.params)
-            dispatchAndRespond(request, commandString: cmd, completion: completion)
-        }
-
-        // grid.notify.hide -- {}
-        register(method: "grid.notify.hide") { request, completion in
-            dispatchAndRespond(request, commandString: "@notify hide", completion: completion)
-        }
-
-        // grid.notify.toggle -- { cell?: string }
-        register(method: "grid.notify.toggle") { request, completion in
-            let cmd = buildCommand(domain: "notify", action: "toggle", params: request.params)
-            dispatchAndRespond(request, commandString: cmd, completion: completion)
-        }
-
-        // grid.notify.push -- { title, body?, priority?, source?, action? }
-        register(method: "grid.notify.push") { request, completion in
-            let cmd = buildCommand(domain: "notify", action: "push", params: request.params)
-            dispatchAndRespond(request, commandString: cmd, completion: completion)
-        }
-
-        // grid.notify.list -- { source?, priority?, all? }
-        register(method: "grid.notify.list") { request, completion in
-            let cmd = buildCommand(domain: "notify", action: "list", params: request.params)
-            dispatchAndRespond(request, commandString: cmd, completion: completion)
-        }
-
-        // grid.notify.dismiss -- { id }
-        register(method: "grid.notify.dismiss") { request, completion in
-            let cmd = buildCommand(domain: "notify", action: "dismiss", params: request.params)
-            dispatchAndRespond(request, commandString: cmd, completion: completion)
-        }
-
-        // grid.notify.clear -- { purge? }
-        register(method: "grid.notify.clear") { request, completion in
-            let cmd = buildCommand(domain: "notify", action: "clear", params: request.params)
-            dispatchAndRespond(request, commandString: cmd, completion: completion)
-        }
-
-        // grid.notify.count -- {}
-        register(method: "grid.notify.count") { request, completion in
-            dispatchAndRespond(request, commandString: "@notify count", completion: completion)
-        }
-
-        // grid.notify.assign -- { cell }
-        register(method: "grid.notify.assign") { request, completion in
-            let cmd = buildCommand(domain: "notify", action: "assign", params: request.params)
-            dispatchAndRespond(request, commandString: cmd, completion: completion)
-        }
-
-        // grid.notify.unassign -- {}
-        register(method: "grid.notify.unassign") { request, completion in
-            dispatchAndRespond(request, commandString: "@notify unassign", completion: completion)
         }
 
         jlog("grid.rpc.registered")
