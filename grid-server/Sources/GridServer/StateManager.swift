@@ -751,6 +751,15 @@ actor StateManager: StateEventHandler, StateProvider {
         var isModal: Bool = false
     }
 
+    // Dedicated concurrent utility queue for blocking AX property queries so
+    // refreshWindowAXProperties never blocks StateManager or the Swift
+    // cooperative thread pool, and a slow app cannot head-of-line block others.
+    private static let axQueryQueue = DispatchQueue(
+        label: "com.thegrid.statemanager.ax",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
     /// Get AX properties for a window (role, subrole, buttons, modal status)
     /// Used for client-side floating/popup detection
     /// Pure decision for the single-AX-window fallback in getAXProperties.
@@ -770,6 +779,10 @@ actor StateManager: StateEventHandler, StateProvider {
     }
 
     private func getAXProperties(pid: pid_t, windowID: UInt32) -> AXWindowProperties {
+        Self.fetchAXProperties(pid: pid, windowID: windowID)
+    }
+
+    private static func fetchAXProperties(pid: pid_t, windowID: UInt32) -> AXWindowProperties {
         let appElement = makeAppElement(pid: pid)
 
         // Get windows for this application
@@ -907,10 +920,19 @@ actor StateManager: StateEventHandler, StateProvider {
     /// Returns the refreshed WindowState, or nil when the window is no longer
     /// tracked (the grace sweep then drops it).
     func refreshWindowAXProperties(_ windowID: UInt32) async -> WindowState? {
-        guard var window = state.windows[String(windowID)] else {
+        guard let pid = state.windows[String(windowID)]?.pid else {
             return nil
         }
-        let axProps = getAXProperties(pid: window.pid, windowID: windowID)
+        let axProps = await withCheckedContinuation { continuation in
+            Self.axQueryQueue.async {
+                continuation.resume(returning: Self.fetchAXProperties(pid: pid, windowID: windowID))
+            }
+        }
+        // Re-check that the window is still tracked and owned by the same PID
+        // after the AX IPC suspension before mutating cached state.
+        guard var window = state.windows[String(windowID)], window.pid == pid else {
+            return nil
+        }
         window.role = axProps.role
         window.subrole = axProps.subrole
         window.parent = axProps.parent

@@ -220,4 +220,194 @@ final class ReconcilerConcurrencyTests: XCTestCase {
         }
         withExtendedLifetime((stateProvider, gridState)) {}
     }
+
+    // Verify axQueue is concurrent and multi-PID sweeps do not head-of-line
+    // block: PID 1 blocks until PID 2 starts executing on axQueue. On a serial
+    // queue or sequential loop, PID 2 could never start until PID 1 returned.
+    func test_ax_queue_does_not_head_of_line_block_across_pids() async {
+        var wmState = WindowManagerState()
+        wmState.metadata.activeSpaceID = 1
+        wmState.spaces["1"] = SpaceState(id: 1, uuid: "u1", type: "user", displayUUID: "d1")
+        var display = DisplayState(uuid: "d1", currentSpaceID: 1, spaces: [1])
+        display.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        wmState.displays = [display]
+
+        for (wid, pid) in [(UInt32(401), pid_t(1001)), (UInt32(402), pid_t(1002))] {
+            var win = WindowState(id: wid)
+            win.pid = pid
+            win.appName = "App\(pid)"
+            win.role = "AXWindow"
+            win.subrole = "AXStandardWindow"
+            win.hasCloseButton = true
+            win.hasFullscreenButton = true
+            win.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+            win.spaces = [1]
+            wmState.windows[String(wid)] = win
+            wmState.applications[String(pid)] = ApplicationState._test_make(pid: pid, name: "App\(pid)")
+        }
+
+        let stateProvider = MockStateProvider(state: wmState)
+        let gridState = GridState()
+        await gridState._test_setLayout(spaceID: "1", layoutID: "test")
+        await gridState._test_setCells(spaceID: "1", cellIDs: ["main"])
+        await gridState.rejectWindow(401)
+        await gridState.rejectWindow(402)
+
+        let reconciler = GridReconciler()
+        await reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
+
+        let secondStarted = DispatchSemaphore(value: 0)
+        final class OverlapFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            var overlapped = false
+            func mark() { lock.withLock { overlapped = true } }
+            func value() -> Bool { lock.withLock { overlapped } }
+        }
+        let overlap = OverlapFlag()
+
+        await reconciler._test_setAXWindowIDs { pid in
+            if pid == 1001 {
+                if secondStarted.wait(timeout: .now() + 2.0) == .success {
+                    overlap.mark()
+                }
+                return []
+            } else {
+                secondStarted.signal()
+                return []
+            }
+        }
+
+        await reconciler._test_rejectedWindowSweep()
+
+        XCTAssertTrue(
+            overlap.value(),
+            "PID 1002 must execute concurrently on axQueue while PID 1001 is blocked"
+        )
+        withExtendedLifetime((stateProvider, gridState)) {}
+    }
+
+    // Verify actor reentrancy guard: if a window is destroyed while
+    // rejectedWindowSweep is suspended in queryAXWindowIDs, resuming must NOT
+    // repopulate axAbsentStreak, axAbsentRetryAt, or lastAXAbsentSkipped, nor
+    // re-adopt the destroyed window.
+    func test_window_destroyed_during_ax_suspension_does_not_leak_bookkeeping() async {
+        var wmState = WindowManagerState()
+        wmState.metadata.activeSpaceID = 1
+        wmState.spaces["1"] = SpaceState(id: 1, uuid: "u1", type: "user", displayUUID: "d1")
+        var display = DisplayState(uuid: "d1", currentSpaceID: 1, spaces: [1])
+        display.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        wmState.displays = [display]
+
+        var win = WindowState(id: 500)
+        win.pid = 2001
+        win.appName = "EphemeralApp"
+        win.role = "AXWindow"
+        win.subrole = "AXStandardWindow"
+        win.hasCloseButton = true
+        win.hasFullscreenButton = true
+        win.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+        win.spaces = [1]
+        wmState.windows["500"] = win
+        wmState.applications["2001"] = ApplicationState._test_make(pid: 2001, name: "EphemeralApp")
+
+        let stateProvider = MockStateProvider(state: wmState)
+        let gridState = GridState()
+        await gridState._test_setLayout(spaceID: "1", layoutID: "test")
+        await gridState._test_setCells(spaceID: "1", cellIDs: ["main"])
+        await gridState.rejectWindow(500)
+
+        let reconciler = GridReconciler()
+        await reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
+
+        let inAX = DispatchSemaphore(value: 0)
+        let releaseAX = DispatchSemaphore(value: 0)
+        await reconciler._test_setAXWindowIDs { _ in
+            inAX.signal()
+            _ = releaseAX.wait(timeout: .now() + 2.0)
+            // Absent from AX: without the post-suspension re-check this would
+            // write to axAbsentStreak, axAbsentRetryAt, and lastAXAbsentSkipped.
+            return []
+        }
+
+        let sweepTask = Task {
+            await reconciler._test_rejectedWindowSweep()
+        }
+
+        // Wait until rejectedWindowSweep is suspended inside queryAXWindowIDs.
+        XCTAssertEqual(inAX.wait(timeout: .now() + 2.0), .success)
+
+        // Destroy the window while the sweep is suspended.
+        await reconciler._test_handle(.windowDestroyed(windowID: 500))
+
+        // Allow the AX lookup to finish and the sweep to resume.
+        releaseAX.signal()
+        await sweepTask.value
+
+        let counts = await reconciler._test_axBookkeepingCounts()
+        XCTAssertEqual(counts.axAbsentStreak, 0, "destroyed window must not repopulate axAbsentStreak")
+        XCTAssertEqual(counts.axAbsentRetryAt, 0, "destroyed window must not repopulate axAbsentRetryAt")
+        XCTAssertEqual(counts.lastAXAbsentSkipped, 0, "destroyed window must not repopulate lastAXAbsentSkipped")
+        XCTAssertEqual(counts.subroleAttempts, 0, "destroyed window must not repopulate subroleRequeryAttempts")
+        let stillRejected = await gridState.isWindowRejected(500)
+        XCTAssertFalse(stillRejected, "destroyed window must stay unrejected")
+        let assignedSpace = await gridState.findSpaceContaining(windowID: 500)
+        XCTAssertNil(assignedSpace, "destroyed window must not be assigned to a cell")
+        withExtendedLifetime((stateProvider, gridState)) {}
+    }
+
+    // Verify handleWindowMoved also re-checks after queryAXWindowIDs suspension
+    // and does not unreject or assign a window that was destroyed mid-flight.
+    func test_window_destroyed_during_move_ax_suspension_is_not_adopted() async {
+        var wmState = WindowManagerState()
+        wmState.metadata.activeSpaceID = 1
+        wmState.spaces["1"] = SpaceState(id: 1, uuid: "u1", type: "user", displayUUID: "d1")
+        var display = DisplayState(uuid: "d1", currentSpaceID: 1, spaces: [1])
+        display.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        wmState.displays = [display]
+
+        var win = WindowState(id: 501)
+        win.pid = 2002
+        win.appName = "EphemeralApp"
+        win.role = "AXWindow"
+        win.subrole = "AXStandardWindow"
+        win.hasCloseButton = true
+        win.hasFullscreenButton = true
+        win.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+        win.spaces = [1]
+        wmState.windows["501"] = win
+        wmState.applications["2002"] = ApplicationState._test_make(pid: 2002, name: "EphemeralApp")
+
+        let stateProvider = MockStateProvider(state: wmState)
+        let gridState = GridState()
+        await gridState._test_setLayout(spaceID: "1", layoutID: "test")
+        await gridState._test_setCells(spaceID: "1", cellIDs: ["main"])
+        await gridState.rejectWindow(501)
+
+        let reconciler = GridReconciler()
+        await reconciler._test_setup(stateProvider: stateProvider, gridState: gridState)
+
+        let inAX = DispatchSemaphore(value: 0)
+        let releaseAX = DispatchSemaphore(value: 0)
+        await reconciler._test_setAXWindowIDs { _ in
+            inAX.signal()
+            _ = releaseAX.wait(timeout: .now() + 2.0)
+            return [501]
+        }
+
+        let moveTask = Task {
+            await reconciler._test_handleWindowMovedUnreject(
+                windowID: 501,
+                frame: CGRect(x: 0, y: 0, width: 800, height: 600)
+            )
+        }
+
+        XCTAssertEqual(inAX.wait(timeout: .now() + 2.0), .success)
+        await reconciler._test_handle(.windowDestroyed(windowID: 501))
+        releaseAX.signal()
+        await moveTask.value
+
+        let assignedSpace = await gridState.findSpaceContaining(windowID: 501)
+        XCTAssertNil(assignedSpace, "window destroyed during move AX suspension must not be adopted")
+        withExtendedLifetime((stateProvider, gridState)) {}
+    }
 }

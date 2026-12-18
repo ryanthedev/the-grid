@@ -220,10 +220,29 @@ actor GridReconciler: StateEventHandler {
 
     private let syncState = SyncState()
 
-    // Dedicated utility queue for blocking AX IPC (AXWindowOracle.windowIDs).
+    // Dedicated concurrent utility queue for blocking AX IPC (AXWindowOracle.windowIDs).
     // Keeps synchronous AXUIElementCopyAttributeValue calls off the Swift
-    // cooperative thread pool so a slow/beachballing app cannot starve actors.
-    private let axQueue = DispatchQueue(label: "com.thegrid.reconciler.ax", qos: .utility)
+    // cooperative thread pool and prevents a slow/beachballing PID from
+    // head-of-line blocking lookups for other PIDs.
+    private let axQueue = DispatchQueue(
+        label: "com.thegrid.reconciler.ax",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
+    // Bounded in-flight destruction tracking for actor reentrancy across
+    // `await queryAXWindowIDs(...)` / `await refreshWindowAXProperties(...)`.
+    // While any AX-querying sweep/handler is suspended (`axQueryDepth > 0`),
+    // `handleWindowDestroyed` records its sequence number in `destroyedAtSeq`.
+    // Once all in-flight queries finish (`axQueryDepth == 0`), the map clears.
+    private var axQueryDepth: Int = 0
+    private var destroyEventSeq: UInt64 = 0
+    private var destroyedAtSeq: [UInt32: UInt64] = [:]
+
+    private func wasDestroyedSince(_ seq: UInt64, windowID: UInt32) -> Bool {
+        guard let destroyedSeq = destroyedAtSeq[windowID] else { return false }
+        return destroyedSeq > seq
+    }
 
     // Dependencies (set via setup)
     // Live AX window lookup, injected so the admission gate can be driven in
@@ -323,6 +342,35 @@ actor GridReconciler: StateEventHandler {
             axQueue.async {
                 continuation.resume(returning: lookup(pid))
             }
+        }
+    }
+
+    // Batch-query multiple PIDs concurrently on axQueue so a slow app does not
+    // head-of-line block lookups for other PIDs.
+    private func queryAXWindowIDs(pids: [pid_t]) async -> [pid_t: Set<UInt32>?] {
+        guard !pids.isEmpty else { return [:] }
+        if pids.count == 1, let only = pids.first {
+            return [only: await queryAXWindowIDs(pid: only)]
+        }
+        let lookup = self.axWindowIDs
+        let queue = self.axQueue
+        return await withTaskGroup(of: (pid_t, Set<UInt32>?).self) { group in
+            for pid in pids {
+                group.addTask {
+                    let result = await withCheckedContinuation { continuation in
+                        queue.async {
+                            continuation.resume(returning: lookup(pid))
+                        }
+                    }
+                    return (pid, result)
+                }
+            }
+            var results: [pid_t: Set<UInt32>?] = [:]
+            results.reserveCapacity(pids.count)
+            for await (pid, ids) in group {
+                results[pid] = ids
+            }
+            return results
         }
     }
 
@@ -505,14 +553,42 @@ actor GridReconciler: StateEventHandler {
         // ax_orphan, off a *live* query -- so adopting on the cache meant the
         // two halves contradicted each other every pass. Ask the same oracle
         // the pruner asks, and abstain on the same unknowns.
+        guard !candidatesByPID.isEmpty else { return }
+
+        let destroySeqAtStart = destroyEventSeq
+        axQueryDepth += 1
+        defer {
+            axQueryDepth -= 1
+            if axQueryDepth == 0 { destroyedAtSeq.removeAll() }
+        }
+
+        let axResults = await queryAXWindowIDs(pids: Array(candidatesByPID.keys))
+
+        // Re-check state after AX IPC suspension: suppression may have turned
+        // on, or windows may have been destroyed, adopted, rejected, or changed
+        // while we were suspended.
+        guard !suppressReconciliation else { return }
+        let currentWMState = await stateProvider.getState()
+        let currentTrackedWids = Set(await gridState.getAllWindowIDs())
+
         var absent: [Int] = []
         for (pid, candidates) in candidatesByPID {
-            guard let axWindowIDs = await queryAXWindowIDs(pid: pid) else {
+            guard let axWindowIDs = axResults[pid] ?? nil else {
                 // Unknown, not empty: the app is busy or unreachable. Adopt
                 // nothing this pass rather than guess.
                 continue
             }
             for candidate in candidates {
+                guard !suppressReconciliation else { return }
+                guard !wasDestroyedSince(destroySeqAtStart, windowID: candidate.wid) else { continue }
+                guard let freshState = currentWMState.windows[String(candidate.wid)],
+                      freshState.pid == pid,
+                      isTileable(window: freshState) else { continue }
+                if currentTrackedWids.contains(candidate.wid) { continue }
+                if await gridState.isWindowRejected(candidate.wid) { continue }
+                // Re-check after the await above before mutating gridState.
+                guard !wasDestroyedSince(destroySeqAtStart, windowID: candidate.wid) else { continue }
+
                 guard axWindowIDs.contains(candidate.wid) else {
                     // Reject rather than merely skip. Candidacy already
                     // excludes rejected wids, so this makes the AX query a
@@ -531,9 +607,9 @@ actor GridReconciler: StateEventHandler {
                 }
                 jlog("validate.win.untracked", data: [
                     "wid": Int(candidate.wid),
-                    "app": candidate.state.appName ?? "unknown",
+                    "app": freshState.appName ?? "unknown",
                 ])
-                await handleWindowCreated(candidate.wid, candidate.state.pid)
+                await handleWindowCreated(candidate.wid, freshState.pid)
             }
         }
 
@@ -840,30 +916,74 @@ actor GridReconciler: StateEventHandler {
         }
         guard !candidates.isEmpty || !staleSubrole.isEmpty else { return }
 
-        var axByPID: [pid_t: AXLookup] = [:]
-        for candidate in candidates + staleSubrole where axByPID[candidate.state.pid] == nil {
-            axByPID[candidate.state.pid] = AXLookup(await queryAXWindowIDs(pid: candidate.state.pid))
+        let destroySeqAtStart = destroyEventSeq
+        axQueryDepth += 1
+        defer {
+            axQueryDepth -= 1
+            if axQueryDepth == 0 { destroyedAtSeq.removeAll() }
         }
+
+        // Collect unique PIDs and query AX concurrently across PIDs so a slow
+        // app does not head-of-line block other PIDs.
+        var uniquePIDs: [pid_t] = []
+        var seenPIDs: Set<pid_t> = []
+        for candidate in candidates + staleSubrole where seenPIDs.insert(candidate.state.pid).inserted {
+            uniquePIDs.append(candidate.state.pid)
+        }
+        let rawAXByPID = await queryAXWindowIDs(pids: uniquePIDs)
+        var axByPID: [pid_t: AXLookup] = [:]
+        axByPID.reserveCapacity(rawAXByPID.count)
+        for (pid, ids) in rawAXByPID {
+            axByPID[pid] = AXLookup(ids)
+        }
+
+        // Re-check live state after the AX IPC suspension so windows destroyed
+        // or changed mid-flight do not repopulate actor bookkeeping maps.
+        guard !suppressReconciliation else { return }
+        var currentRejected = await gridState.getRejectedWindows()
+        var currentWMState = await stateProvider.getState()
 
         // Re-query the latched subrole for windows AX still exposes. Safe to do
         // here and nowhere else: these windows are already rejected, so a
         // refresh can only add one back, never drop one that tiles today.
         var recovered: [Int] = []
         for (wid, windowState) in staleSubrole {
+            guard !suppressReconciliation else { return }
             guard axByPID[windowState.pid]?.exposes(wid) == true else { continue }
+            guard !wasDestroyedSince(destroySeqAtStart, windowID: wid),
+                  currentRejected.contains(wid),
+                  let currentWin = currentWMState.windows[String(wid)],
+                  currentWin.pid == windowState.pid else { continue }
             subroleRequeryAttempts[wid, default: 0] += 1
-            guard let fresh = await stateProvider.refreshWindowAXProperties(wid),
-                  isTileable(window: fresh) else { continue }
+            guard let fresh = await stateProvider.refreshWindowAXProperties(wid) else { continue }
+            // Re-check after refreshWindowAXProperties suspension before mutating.
+            guard !wasDestroyedSince(destroySeqAtStart, windowID: wid),
+                  await gridState.isWindowRejected(wid) else { continue }
+            guard isTileable(window: fresh) else { continue }
             subroleRequeryAttempts.removeValue(forKey: wid)
             recovered.append(Int(wid))
             candidates.append((wid, fresh))
+            currentWMState.windows[String(wid)] = fresh
         }
         if !recovered.isEmpty {
             jlog("sweep.subrole.recovered", data: ["count": recovered.count, "wids": recovered.sorted()])
         }
 
+        if !staleSubrole.isEmpty {
+            guard !suppressReconciliation else { return }
+            currentRejected = await gridState.getRejectedWindows()
+            currentWMState = await stateProvider.getState()
+        }
+
         var skipped: Set<UInt32> = []
         for (wid, windowState) in candidates {
+            guard !suppressReconciliation else { return }
+            guard !wasDestroyedSince(destroySeqAtStart, windowID: wid),
+                  currentRejected.contains(wid),
+                  let currentWin = currentWMState.windows[String(wid)],
+                  currentWin.pid == windowState.pid,
+                  isTileable(window: currentWin) else { continue }
+
             // Same cached-role hazard as adoption: un-rejecting on the cache
             // is a second door into the adopt/prune loop.
             guard axByPID[windowState.pid]?.exposes(wid) == true else {
@@ -873,6 +993,10 @@ actor GridReconciler: StateEventHandler {
                 axAbsentRetryAt[wid] = sweepTick &+ SweepBackoffPolicy.delayTicks(streak: streak)
                 continue
             }
+            // Re-check rejection right before unrejecting in case an earlier
+            // candidate's await allowed another task to destroy/unreject wid.
+            guard await gridState.isWindowRejected(wid),
+                  !wasDestroyedSince(destroySeqAtStart, windowID: wid) else { continue }
             axAbsentStreak.removeValue(forKey: wid)
             axAbsentRetryAt.removeValue(forKey: wid)
             lastAXAbsentSkipped.remove(wid)
@@ -880,14 +1004,14 @@ actor GridReconciler: StateEventHandler {
             await gridState.unrejectWindow(wid)
             jlog("sweep.unrejected", data: [
                 "wid": wid,
-                "w": windowState.frame.width,
-                "h": windowState.frame.height,
+                "w": currentWin.frame.width,
+                "h": currentWin.frame.height,
             ])
 
             if syncState.hasPendingLaunchTarget() {
-                await handlePendingLaunchWindow(wid, windowState.pid)
+                await handlePendingLaunchWindow(wid, currentWin.pid)
             } else {
-                await handleWindowCreated(wid, windowState.pid)
+                await handleWindowCreated(wid, currentWin.pid)
             }
         }
 
@@ -897,8 +1021,9 @@ actor GridReconciler: StateEventHandler {
         // skipped on different ticks, so the set alternated and logged every
         // time (52k lines, a quarter of one machine's log). A wid stays in the
         // logged set until it recovers above or is destroyed.
-        let newlyAbsent = skipped.subtracting(lastAXAbsentSkipped)
-        lastAXAbsentSkipped.formUnion(skipped)
+        let liveSkipped = skipped.filter { !wasDestroyedSince(destroySeqAtStart, windowID: $0) }
+        let newlyAbsent = liveSkipped.subtracting(lastAXAbsentSkipped)
+        lastAXAbsentSkipped.formUnion(liveSkipped)
         if !newlyAbsent.isEmpty {
             jlog("sweep.unreject.skip", data: [
                 "reason": "ax_absent",
@@ -1112,12 +1237,20 @@ actor GridReconciler: StateEventHandler {
     }
 
     private func handleWindowDestroyed(_ windowID: UInt32) async {
+        // Record destruction for any AX-querying sweep/handler currently
+        // suspended so it won't repopulate bookkeeping maps upon resuming.
+        destroyEventSeq &+= 1
+        if axQueryDepth > 0 {
+            destroyedAtSeq[windowID] = destroyEventSeq
+        }
+
         // Drop per-window sweep bookkeeping so these maps cannot grow without
         // bound across a long-lived server with heavy window churn.
         subroleRequeryAttempts.removeValue(forKey: windowID)
         axAbsentStreak.removeValue(forKey: windowID)
         axAbsentRetryAt.removeValue(forKey: windowID)
         lastAXAbsentSkipped.remove(windowID)
+        notStandardGrace.removeValue(forKey: windowID)
         notStandardExpired.remove(windowID)
         FloatOverrides.remove(windowID)
 
@@ -1808,20 +1941,40 @@ actor GridReconciler: StateEventHandler {
         guard isTileable(window: windowState) else { return }
 
         // Third admission door -- gate it on the same live oracle.
+        let destroySeqAtStart = destroyEventSeq
+        axQueryDepth += 1
+        defer {
+            axQueryDepth -= 1
+            if axQueryDepth == 0 { destroyedAtSeq.removeAll() }
+        }
+
         guard let axWindowIDs = await queryAXWindowIDs(pid: windowState.pid),
               axWindowIDs.contains(windowID) else {
             jlog("reconcile.unreject.skip", data: ["wid": Int(windowID), "reason": "ax_absent"])
             return
         }
 
-        await gridState.unrejectWindow(windowID)
+        // Re-check after AX IPC suspension: the window may have been destroyed,
+        // already unrejected, or changed while we were suspended.
+        guard !suppressReconciliation,
+              !wasDestroyedSince(destroySeqAtStart, windowID: windowID),
+              await gridState.isWindowRejected(windowID) else { return }
+        let freshWMState = await stateProvider.getState()
+        guard let freshWindow = freshWMState.windows[String(windowID)],
+              freshWindow.pid == windowState.pid,
+              isTileable(window: freshWindow),
+              !wasDestroyedSince(destroySeqAtStart, windowID: windowID) else { return }
+
+        axAbsentStreak.removeValue(forKey: windowID)
+        axAbsentRetryAt.removeValue(forKey: windowID)
         lastAXAbsentSkipped.remove(windowID)
+        await gridState.unrejectWindow(windowID)
         jlog("reconcile.win.unrejected", data: ["wid": windowID, "w": frame.width, "h": frame.height])
 
         if syncState.hasPendingLaunchTarget() {
-            await handlePendingLaunchWindow(windowID, windowState.pid)
+            await handlePendingLaunchWindow(windowID, freshWindow.pid)
         } else {
-            await handleWindowCreated(windowID, windowState.pid)
+            await handleWindowCreated(windowID, freshWindow.pid)
         }
     }
 
@@ -2536,5 +2689,21 @@ actor GridReconciler: StateEventHandler {
     // _test_setGridApply: inject a GridApply instance with test hooks (DW-5.3).
     nonisolated func _test_setGridApply(_ apply: GridApply) {
         syncState.setApply(apply)
+    }
+
+    // _test_axBookkeepingCounts: inspect actor-isolated AX sweep dictionaries
+    // to verify windows destroyed mid-query do not leak entries back in.
+    func _test_axBookkeepingCounts() -> (
+        subroleAttempts: Int,
+        axAbsentStreak: Int,
+        axAbsentRetryAt: Int,
+        lastAXAbsentSkipped: Int
+    ) {
+        (
+            subroleRequeryAttempts.count,
+            axAbsentStreak.count,
+            axAbsentRetryAt.count,
+            lastAXAbsentSkipped.count
+        )
     }
 }
