@@ -283,37 +283,27 @@ final class SocketServerHardeningTests: XCTestCase {
         defer { server.stop() }
 
         // Client 1: stalled reader — never calls recv(). Shrink its SO_RCVBUF so
-        // the kernel socket buffer fills up quickly.
+        // the kernel socket buffer fills up quickly on a single large broadcast.
         let stalled = try connectClient(to: path)
         defer { close(stalled) }
         var smallBuf: Int32 = 4096
         setsockopt(stalled, SOL_SOCKET, SO_RCVBUF, &smallBuf, socklen_t(MemoryLayout<Int32>.size))
 
         XCTAssertTrue(waitUntil(timeout: 1.0) { server.getClientSockets().count == 1 })
-
-        // Fill the stalled client's socket buffer until send() times out on SO_SNDTIMEO.
-        let bigPayload = String(repeating: "X", count: 32 * 1024)
-        let fillEvent = Message(event: Event(eventType: "test.fill", data: AnyCodable(["blob": bigPayload])))
         let stalledServerFd = server.getClientSockets()[0]
-
-        // A few writes fill the kernel buffer; once full, SO_SNDTIMEO bounds each write to ~0.2s.
-        let fillStart = Date()
-        for _ in 0..<8 {
-            server.sendMessage(fillEvent, to: stalledServerFd)
-            if Date().timeIntervalSince(fillStart) >= 0.15 {
-                // We hit SO_SNDTIMEO — buffer is definitely saturated.
-                break
-            }
-        }
 
         // Client 2: healthy client that reads broadcasts AND sends RPCs.
         let healthy = try connectClient(to: path)
         defer { close(healthy) }
+        var healthyBuf: Int32 = 256 * 1024
+        setsockopt(healthy, SOL_SOCKET, SO_RCVBUF, &healthyBuf, socklen_t(MemoryLayout<Int32>.size))
         XCTAssertTrue(waitUntil(timeout: 1.0) { server.getClientSockets().count == 2 })
 
-        // Kick off a broadcast on a background queue. Even if the stalled client
-        // is visited first and blocks for SO_SNDTIMEO (0.2s), it must NOT hold
-        // stateLock or block Client 2's RPC replies.
+        // Kick off a large broadcast on a background queue. The 64 KB payload
+        // exceeds the stalled client's kernel buffer and triggers SO_SNDTIMEO (0.2s),
+        // which must disconnect the stalled client without holding stateLock or
+        // blocking Client 2's RPC replies.
+        let bigPayload = String(repeating: "X", count: 64 * 1024)
         let broadcastDone = expectation(description: "broadcast completes despite stalled client")
         let markerEvent = Message(event: Event(eventType: "test.isolated", data: AnyCodable(["blob": bigPayload])))
         DispatchQueue.global().async {
@@ -343,6 +333,54 @@ final class SocketServerHardeningTests: XCTestCase {
         wait(for: [broadcastDone], timeout: 3.0)
         XCTAssertTrue(gotRPC, "healthy client must receive its RPC reply even when another client is stalled")
         XCTAssertTrue(gotBroadcast, "healthy client must receive the broadcast even when another client is stalled")
+
+        // Stalled client must be disconnected and removed after its send times out
+        // so a partial JSONL frame cannot corrupt the stream and future broadcasts
+        // do not stall again.
+        XCTAssertTrue(
+            waitUntil(timeout: 2.0) {
+                let live = server.getClientSockets()
+                return !live.contains(stalledServerFd) && live.count == 1
+            },
+            "stalled client must be disconnected after send timeout"
+        )
+
+        // Drain any bytes buffered before the timeout and verify the server closed the socket.
+        setRecvTimeout(stalled, timeout: 0.5)
+        var drainBuf = [UInt8](repeating: 0, count: 4096)
+        var sawEOF = false
+        for _ in 0..<64 {
+            let n = recv(stalled, &drainBuf, drainBuf.count, 0)
+            if n == 0 {
+                sawEOF = true
+                break
+            } else if n < 0 {
+                if errno == EINTR { continue }
+                sawEOF = true
+                break
+            }
+        }
+        XCTAssertTrue(sawEOF, "stalled client socket must see EOF/close after send timeout")
+
+        // Subsequent broadcasts must complete promptly (no longer stalling for SO_SNDTIMEO)
+        // and still be delivered to the healthy client.
+        let followUpEvent = Message(event: Event(eventType: "test.after_stall", data: AnyCodable(["ok": true])))
+        let followUpStart = Date()
+        server.broadcast(followUpEvent)
+        let followUpElapsed = Date().timeIntervalSince(followUpStart)
+        XCTAssertLessThan(
+            followUpElapsed,
+            0.15,
+            "subsequent broadcasts must complete promptly without stalling on the disconnected client"
+        )
+
+        guard let followUpLine = readLine(from: healthy, timeout: 1.0) else {
+            XCTFail("healthy client must still receive broadcasts promptly after stalled client disconnects")
+            return
+        }
+        let followUpMsg = try decodeMessage(followUpLine)
+        XCTAssertEqual(followUpMsg.type, .event)
+        XCTAssertEqual(followUpMsg.event?.eventType, "test.after_stall")
     }
 
     // MARK: - 4. isRunning Thread Safety & FullWrite WouldBlock Behavior

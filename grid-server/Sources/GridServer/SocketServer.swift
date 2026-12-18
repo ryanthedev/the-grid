@@ -155,7 +155,14 @@ class SocketServer {
     /// closing it, then drain its write queue after `shutdown()` so no in-flight
     /// write can hit a closed-and-reused fd.
     private func closeClientSocket(_ fd: Int32, expectedGeneration: UInt64? = nil) {
-        let removed: ClientConnection? = stateLock.withLock {
+        guard let conn = removeClientConnection(fd, expectedGeneration: expectedGeneration) else {
+            return
+        }
+        SocketServer.drainAndClose(conn)
+    }
+
+    private func removeClientConnection(_ fd: Int32, expectedGeneration: UInt64? = nil) -> ClientConnection? {
+        stateLock.withLock {
             guard let existing = clientSockets[fd] else { return nil }
             if let expectedGeneration, existing.generation != expectedGeneration {
                 return nil
@@ -163,8 +170,15 @@ class SocketServer {
             clientSockets.removeValue(forKey: fd)
             return existing
         }
-        guard let conn = removed else { return }
+    }
 
+    private func isClientLive(_ fd: Int32, generation: UInt64) -> Bool {
+        stateLock.withLock {
+            clientSockets[fd]?.generation == generation
+        }
+    }
+
+    private static func drainAndClose(_ conn: ClientConnection) {
         _ = shutdown(conn.fd, SHUT_RDWR)
         conn.writeQueue.sync {}
         close(conn.fd)
@@ -264,12 +278,12 @@ class SocketServer {
         var buffer = Data()
         let readSize = 4096
 
-        while isRunning {
+        while isRunning && isClientLive(socket, generation: generation) {
             var chunk = [UInt8](repeating: 0, count: readSize)
             let bytesRead = recv(socket, &chunk, readSize, 0)
 
             if bytesRead < 0 {
-                if errno == EINTR && isRunning {
+                if errno == EINTR && isRunning && isClientLive(socket, generation: generation) {
                     continue
                 }
                 break
@@ -434,6 +448,15 @@ class SocketServer {
                     JSONLogger.shared.log("sock.err", data: ["op": "send", "socket": socket, "reason": "disconnected"])
                 }
             case .failed(let err):
+                // Detach immediately under lock so no queued or future write can
+                // append to a half-written JSONL frame or stall again on SO_SNDTIMEO.
+                // Shutdown, drain writeQueue, and close the fd asynchronously outside
+                // writeQueue to avoid deadlocking writeQueue.sync.
+                if let removed = removeClientConnection(socket, expectedGeneration: conn.generation) {
+                    DispatchQueue.global(qos: .utility).async {
+                        SocketServer.drainAndClose(removed)
+                    }
+                }
                 Task {
                     JSONLogger.shared.log("sock.err", data: ["op": "send", "socket": socket, "errno": Int(err)])
                 }
