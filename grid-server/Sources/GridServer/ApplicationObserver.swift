@@ -16,7 +16,7 @@ class ApplicationObserver {
     weak var stateManager: StateManager?
 
     // Notification types we observe
-    private static let observedNotifications: [CFString] = [
+    static let observedNotifications: [CFString] = [
         kAXCreatedNotification as CFString,
         kAXUIElementDestroyedNotification as CFString,
         kAXFocusedWindowChangedNotification as CFString,
@@ -30,6 +30,53 @@ class ApplicationObserver {
     init(pid: pid_t, appName: String? = nil) {
         self.pid = pid
         self.appName = appName ?? "Unknown"
+    }
+
+    struct RegistrationResult: Equatable {
+        let successCount: Int
+        let attemptedCount: Int
+        let abortedOnTimeout: Bool
+    }
+
+    /// Whether an AXObserverAddNotification error indicates the target app is
+    /// unresponsive/launching (.cannotComplete / -25204) so remaining
+    /// registrations in this pass should be skipped instead of burning
+    /// consecutive timeouts.
+    static func shouldAbortRegistration(on error: AXError) -> Bool {
+        return error == .cannotComplete
+    }
+
+    /// Register notifications via `register`, short-circuiting on the first
+    /// `.cannotComplete` (-25204) to avoid burning consecutive main-thread
+    /// timeouts on an unresponsive or launching app.
+    static func registerNotifications(
+        _ notifications: [CFString] = observedNotifications,
+        register: (CFString) -> AXError,
+        onFailure: (CFString, AXError) -> Void = { _, _ in }
+    ) -> RegistrationResult {
+        var successCount = 0
+        var attemptedCount = 0
+        var abortedOnTimeout = false
+
+        for notification in notifications {
+            attemptedCount += 1
+            let result = register(notification)
+            if result == .success {
+                successCount += 1
+            } else {
+                onFailure(notification, result)
+                if shouldAbortRegistration(on: result) {
+                    abortedOnTimeout = true
+                    break
+                }
+            }
+        }
+
+        return RegistrationResult(
+            successCount: successCount,
+            attemptedCount: attemptedCount,
+            abortedOnTimeout: abortedOnTimeout
+        )
     }
 
     /// Start observing this application's windows
@@ -54,24 +101,22 @@ class ApplicationObserver {
 
         self.observer = observerRef
 
-        // Get application AX element
-        let appElement = AXUIElementCreateApplication(pid)
+        // Get application AX element with bounded messaging timeout
+        let appElement = makeAppElement(pid: pid)
 
-        // Register for each notification type
+        // Register for each notification type, aborting on the first
+        // .cannotComplete (-25204) instead of burning consecutive timeouts.
         let context = Unmanaged.passUnretained(self).toOpaque()
-        var successCount = 0
-
-        for notification in Self.observedNotifications {
-            let result = AXObserverAddNotification(
-                observerRef,
-                appElement,
-                notification,
-                context
-            )
-
-            if result == .success {
-                successCount += 1
-            } else {
+        let registration = Self.registerNotifications(
+            register: { notification in
+                AXObserverAddNotification(
+                    observerRef,
+                    appElement,
+                    notification,
+                    context
+                )
+            },
+            onFailure: { notification, result in
                 Task {
                     JSONLogger.shared.log("ax.fail", data: [
                         "op": "register_notif",
@@ -80,7 +125,8 @@ class ApplicationObserver {
                     ])
                 }
             }
-        }
+        )
+        let successCount = registration.successCount
 
         guard successCount > 0 else {
             Task {
@@ -161,7 +207,7 @@ class ApplicationObserver {
             // The callback element IS the focused window, get its ID directly
             guard let windowID = getWindowID(from: element) else {
                 // Fallback: try querying the app element for focused window
-                let appElement = AXUIElementCreateApplication(pid)
+                let appElement = makeAppElement(pid: pid)
                 let (focusedWindow, axError) = getFocusedWindowWithError(from: appElement)
                 guard let focusedWindow = focusedWindow,
                       let fallbackWindowID = getWindowID(from: focusedWindow) else {
@@ -293,14 +339,6 @@ class ApplicationObserver {
     }
 
     private func getWindowID(from element: AXUIElement) -> UInt32? {
-        var windowID: CFTypeRef?
-        let error = AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &windowID)
-
-        if error == .success, let id = windowID as? UInt32 {
-            return id
-        }
-
-        // Fallback: try to get CGWindowID
         var cgWindowID: UInt32 = 0
         let result = _AXUIElementGetWindow(element, &cgWindowID)
 
