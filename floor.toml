@@ -1,0 +1,17 @@
+# Floor repository policy for theGrid
+auto_push = true
+agent_timeout_ms = 600000
+
+[oracle]
+verify = "make server-test"
+tier = "T0"
+
+[worktree]
+copy = []
+shared_caches = []
+siblings = []
+
+[standards]
+architecture = "existing"
+strict_types = true
+require_tests = true
