@@ -24,6 +24,8 @@ class MessageHandler {
     private var _inputStateProvider: any StateProvider = StateManager.shared
     private var _inputFreshnessProvider: (@Sendable () -> ObserveFreshnessSnapshot)?
     private var _inputSynthesizer: any InputSynthesizing = InputSynthesizer.shared
+    private var _inputFocusVerifier: (@Sendable (UInt32) async -> Result<FocusTarget, FocusRefusal>)?
+    private var _inputStillFocusedCheck: (@Sendable (FocusTarget) -> Bool)?
 
     /// Simple border manager for handling simplified border system
     weak var simpleBorderManager: SimpleBorderManager?
@@ -52,6 +54,18 @@ class MessageHandler {
     var inputSynthesizer: any InputSynthesizing {
         get { handlersQueue.sync { _inputSynthesizer } }
         set { handlersQueue.sync { _inputSynthesizer = newValue } }
+    }
+
+    /// Optional focus verification override for `input.*` RPC handlers (injectable for tests).
+    var inputFocusVerifier: (@Sendable (UInt32) async -> Result<FocusTarget, FocusRefusal>)? {
+        get { handlersQueue.sync { _inputFocusVerifier } }
+        set { handlersQueue.sync { _inputFocusVerifier = newValue } }
+    }
+
+    /// Optional focus-hold check override for `input.*` keyboard synthesis (injectable for tests).
+    var inputStillFocusedCheck: (@Sendable (FocusTarget) -> Bool)? {
+        get { handlersQueue.sync { _inputStillFocusedCheck } }
+        set { handlersQueue.sync { _inputStillFocusedCheck = newValue } }
     }
 
     init(logger: Logger? = nil) {

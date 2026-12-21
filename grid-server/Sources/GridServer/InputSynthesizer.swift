@@ -211,6 +211,30 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
         return target
     }
 
+    /// Deterministically precompute every interpolated drag waypoint from `from`
+    /// to `to` over `steps` steps (clamped to `1...maxDragSteps`).
+    ///
+    /// Always uses the exact supplied destination point `to` for the final step
+    /// (never `from + (to - from) * 1.0`, which can round onto a redaction boundary
+    /// or outside `sourceRectPt` in IEEE 754 floating-point arithmetic).
+    static func dragWaypoints(from: CGPoint, to: CGPoint, steps: Int = 12) -> [CGPoint] {
+        let n = min(max(steps, 1), Self.maxDragSteps)
+        var waypoints: [CGPoint] = []
+        waypoints.reserveCapacity(n)
+        for i in 1...n {
+            if i == n {
+                waypoints.append(to)
+            } else {
+                let t = CGFloat(i) / CGFloat(n)
+                waypoints.append(CGPoint(
+                    x: from.x + (to.x - from.x) * t,
+                    y: from.y + (to.y - from.y) * t
+                ))
+            }
+        }
+        return waypoints
+    }
+
     func drag(
         from: CGPoint,
         to: CGPoint,
@@ -219,6 +243,7 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
         flags: CGEventFlags = [],
         freshnessCheck: (() -> Bool)? = nil
     ) throws {
+        let waypoints = Self.dragWaypoints(from: from, to: to, steps: steps)
         try checkOnScreen(from)
         try checkOnScreen(to)
         if let freshnessCheck, !freshnessCheck() {
@@ -231,17 +256,14 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
         try post(button.down, at: from, button: button, clickState: 1, flags: flags)
         var lastValidPoint = from
         sleep(settle * 3)
-        let n = min(max(steps, 1), Self.maxDragSteps)
-        for i in 1...n {
+        for (index, p) in waypoints.enumerated() {
             if let freshnessCheck, !freshnessCheck() {
                 // Button is currently held down: immediately post a matching mouseUp
                 // release at the last valid point so the button is never left stuck down.
                 try? post(button.up, at: lastValidPoint, button: button, clickState: 1, flags: flags)
                 sleep(settle)
-                throw InputError.receiptStale(posted: i - 1)
+                throw InputError.receiptStale(posted: index)
             }
-            let t = CGFloat(i) / CGFloat(n)
-            let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
             try post(button.dragged, at: p, button: button, clickState: 1, flags: flags)
             lastValidPoint = p
             sleep(dragStepDelay)
@@ -250,7 +272,7 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
         if let freshnessCheck, !freshnessCheck() {
             try? post(button.up, at: lastValidPoint, button: button, clickState: 1, flags: flags)
             sleep(settle)
-            throw InputError.receiptStale(posted: n)
+            throw InputError.receiptStale(posted: waypoints.count)
         }
         try post(button.up, at: to, button: button, clickState: 1, flags: flags)
         sleep(settle)
@@ -331,7 +353,13 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
         var i = 0
         while i < units.count {
             if let freshnessCheck, !freshnessCheck() { throw InputError.receiptStale(posted: i) }
-            if let stillFocused, !stillFocused() { throw InputError.focusLost(posted: i) }
+            if let stillFocused {
+                if !stillFocused() { throw InputError.focusLost(posted: i) }
+                // Revalidate freshness AFTER the synchronous cross-process AX focus query
+                // and immediately before posting keyDown so a geometryRevision or activeSpaceID
+                // change during stillFocused() fails closed with zero posted events for this chunk.
+                if let freshnessCheck, !freshnessCheck() { throw InputError.receiptStale(posted: i) }
+            }
             var end = min(i + size, units.count)
             // Never split a surrogate pair across two events.
             if end < units.count, UTF16.isLeadSurrogate(units[end - 1]) { end += 1 }
@@ -360,7 +388,13 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
     ) throws {
         for n in 0..<min(max(count, 1), Self.maxRepeat) {
             if let freshnessCheck, !freshnessCheck() { throw InputError.receiptStale(posted: n) }
-            if let stillFocused, !stillFocused() { throw InputError.focusLost(posted: n) }
+            if let stillFocused {
+                if !stillFocused() { throw InputError.focusLost(posted: n) }
+                // Revalidate freshness AFTER the synchronous cross-process AX focus query
+                // and immediately before posting keyDown so a geometryRevision or activeSpaceID
+                // change during stillFocused() fails closed with zero posted events for this press.
+                if let freshnessCheck, !freshnessCheck() { throw InputError.receiptStale(posted: n) }
+            }
             for down in [true, false] {
                 guard let ev = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(combo.keyCode), keyDown: down) else {
                     throw InputError.eventFailed("key")

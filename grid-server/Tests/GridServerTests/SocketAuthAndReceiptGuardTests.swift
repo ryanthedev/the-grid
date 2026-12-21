@@ -2980,4 +2980,366 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
             "press must halt after repeat 1's key-up without posting repeats 2..4"
         )
     }
+
+    // MARK: - 10. Post-stillFocused() Freshness Recheck & Precomputed Drag Waypoint Guard
+
+    func testFreshnessRecheckAfterStillFocusedFailsClosedWithZeroEventsForTypeAndPress() {
+        final class AtomicCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            @discardableResult
+            func increment() -> Int {
+                lock.withLock {
+                    value += 1
+                    return value
+                }
+            }
+            var count: Int { lock.withLock { value } }
+        }
+
+        let primary = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        let stateProvider = FakeReceiptStateProvider(state: makeState(displays: [primary]))
+        let notifier = GridGeometryNotifier()
+        for _ in 0..<5 {
+            notifier.notifyGeometryChanged(reason: "test.init")
+        }
+
+        let selfPid = getpid()
+        let dummyWindow = AXUIElementCreateApplication(selfPid)
+
+        // 1. input.key.press: geometryRevision advances inside stillFocused() -> -32003 & ZERO events.
+        do {
+            let lock = NSLock()
+            var posted: [CGEventType] = []
+            let focusChecks = AtomicCounter()
+
+            let synth = InputSynthesizer(
+                eventPoster: { ev, _ in
+                    lock.withLock { posted.append(ev.type) }
+                },
+                sleepFn: { _ in }
+            )
+
+            let handler = MessageHandler()
+            handler.inputSynthesizer = synth
+            handler.inputStateProvider = stateProvider
+            handler.geometryNotifier = notifier
+            handler.inputFocusVerifier = { wid in
+                .success(MessageHandler.FocusTarget(windowID: wid, pid: selfPid, window: dummyWindow))
+            }
+            handler.inputStillFocusedCheck = { _ in
+                focusChecks.increment()
+                notifier.notifyGeometryChanged(reason: "test.press.during.stillFocused")
+                return true
+            }
+            handler.finalizeRegistration()
+
+            let rev = notifier.currentRevision
+            let resp = dispatchRPC(handler, method: "input.key.press", params: [
+                "key": "a",
+                "count": 1,
+                "windowId": 101,
+                "receipt": makeReceiptDict(geometryRevision: rev, displayUuid: "DISP-PRIMARY", spaceId: 42)
+            ])
+
+            XCTAssertEqual(resp.error?.code, -32003, "press must fail closed with -32003 when geometryRevision advances during stillFocused()")
+            XCTAssertEqual(focusChecks.count, 1, "stillFocused() should have been called before failing closed")
+            XCTAssertTrue(lock.withLock { posted.isEmpty }, "press must post ZERO CGEvents when stale after stillFocused()")
+        }
+
+        // 2. input.key.type: geometryRevision advances inside stillFocused() -> -32003 & ZERO events.
+        do {
+            let lock = NSLock()
+            var posted: [CGEventType] = []
+            let focusChecks = AtomicCounter()
+
+            let synth = InputSynthesizer(
+                eventPoster: { ev, _ in
+                    lock.withLock { posted.append(ev.type) }
+                },
+                sleepFn: { _ in }
+            )
+
+            let handler = MessageHandler()
+            handler.inputSynthesizer = synth
+            handler.inputStateProvider = stateProvider
+            handler.geometryNotifier = notifier
+            handler.inputFocusVerifier = { wid in
+                .success(MessageHandler.FocusTarget(windowID: wid, pid: selfPid, window: dummyWindow))
+            }
+            handler.inputStillFocusedCheck = { _ in
+                focusChecks.increment()
+                notifier.notifyGeometryChanged(reason: "test.type.during.stillFocused")
+                return true
+            }
+            handler.finalizeRegistration()
+
+            let rev = notifier.currentRevision
+            let resp = dispatchRPC(handler, method: "input.key.type", params: [
+                "text": "secret",
+                "allowSecure": true,
+                "windowId": 101,
+                "receipt": makeReceiptDict(geometryRevision: rev, displayUuid: "DISP-PRIMARY", spaceId: 42)
+            ])
+
+            XCTAssertEqual(resp.error?.code, -32003, "type must fail closed with -32003 when geometryRevision advances during stillFocused()")
+            XCTAssertEqual(focusChecks.count, 1, "stillFocused() should have been called before failing closed")
+            XCTAssertTrue(lock.withLock { posted.isEmpty }, "type must post ZERO CGEvents when stale after stillFocused()")
+        }
+
+        // 3. activeSpaceID changes inside stillFocused() (without bumping geometryRevision) -> -32003 & ZERO events.
+        do {
+            let lock = NSLock()
+            var posted: [CGEventType] = []
+
+            let synth = InputSynthesizer(
+                eventPoster: { ev, _ in
+                    lock.withLock { posted.append(ev.type) }
+                },
+                sleepFn: { _ in }
+            )
+
+            let handler = MessageHandler()
+            handler.inputSynthesizer = synth
+            handler.inputStateProvider = stateProvider
+            handler.geometryNotifier = notifier
+            handler.inputFocusVerifier = { wid in
+                .success(MessageHandler.FocusTarget(windowID: wid, pid: selfPid, window: dummyWindow))
+            }
+            handler.inputStillFocusedCheck = { _ in
+                stateProvider.setState(self.makeState(displays: [self.makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 99)]))
+                return true
+            }
+            handler.finalizeRegistration()
+
+            let rev = notifier.currentRevision
+            let resp = dispatchRPC(handler, method: "input.key.type", params: [
+                "text": "hello",
+                "allowSecure": true,
+                "windowId": 101,
+                "receipt": makeReceiptDict(geometryRevision: rev, displayUuid: "DISP-PRIMARY", spaceId: 42)
+            ])
+            stateProvider.setState(makeState(displays: [primary]))
+
+            XCTAssertEqual(resp.error?.code, -32003, "type must fail closed with -32003 when activeSpaceID changes during stillFocused()")
+            XCTAssertTrue(lock.withLock { posted.isEmpty }, "space change during stillFocused() must post ZERO CGEvents")
+        }
+
+        // 4. Multi-chunk type: chunk 1 posts normally, chunk 2's stillFocused() advances geometryRevision ->
+        //    only chunk 1 is posted and chunk 2 fails closed with -32003.
+        do {
+            let lock = NSLock()
+            var posted: [CGEventType] = []
+            let focusChecks = AtomicCounter()
+
+            let synth = InputSynthesizer(
+                eventPoster: { ev, _ in
+                    lock.withLock { posted.append(ev.type) }
+                },
+                sleepFn: { _ in }
+            )
+
+            let handler = MessageHandler()
+            handler.inputSynthesizer = synth
+            handler.inputStateProvider = stateProvider
+            handler.geometryNotifier = notifier
+            handler.inputFocusVerifier = { wid in
+                .success(MessageHandler.FocusTarget(windowID: wid, pid: selfPid, window: dummyWindow))
+            }
+            handler.inputStillFocusedCheck = { _ in
+                if focusChecks.increment() == 2 {
+                    notifier.notifyGeometryChanged(reason: "test.type.chunk2.during.stillFocused")
+                }
+                return true
+            }
+            handler.finalizeRegistration()
+
+            let rev = notifier.currentRevision
+            let resp = dispatchRPC(handler, method: "input.key.type", params: [
+                "text": "abcdefghij", // 2 chunks of 5 UTF-16 units
+                "allowSecure": true,
+                "windowId": 101,
+                "receipt": makeReceiptDict(geometryRevision: rev, displayUuid: "DISP-PRIMARY", spaceId: 42)
+            ])
+
+            XCTAssertEqual(resp.error?.code, -32003)
+            XCTAssertEqual(focusChecks.count, 2)
+            XCTAssertEqual(lock.withLock { posted }, [.keyDown, .keyUp], "chunk 2 must post zero events when stale during stillFocused()")
+        }
+    }
+
+    func testDragWaypointsUsesExactFinalEndpointNeverRoundingOntoRedaction() {
+        let from = CGPoint(x: -1000.0, y: 10.0)
+        let to = CGPoint(x: 0.99999999999999, y: 10.0)
+
+        // Confirm the IEEE 754 hazard that the naive `from + (to - from) * 1.0` formula triggers.
+        XCTAssertLessThan(to.x, 1.0)
+        XCTAssertGreaterThanOrEqual(from.x + (to.x - from.x) * 1.0, 1.0, "naive final interpolation rounds onto x == 1.0")
+
+        // Deterministic helper must return the exact supplied destination point for the final step.
+        let waypoints = InputSynthesizer.dragWaypoints(from: from, to: to, steps: 12)
+        XCTAssertEqual(waypoints.count, 12)
+        XCTAssertEqual(waypoints.last, to, "final drag waypoint must equal exact supplied destination point")
+        XCTAssertTrue(waypoints.allSatisfy { $0.x < 1.0 }, "no waypoint may round onto or past redaction boundary x=1")
+
+        // End-to-end RPC test with real InputSynthesizer verifying every posted CGEvent stays strictly left of x=1.
+        let spanDisplay = DisplayState(
+            uuid: "DISP-SPAN",
+            currentSpaceID: 42,
+            spaces: [42],
+            displayID: 1,
+            name: "Spanning Display",
+            frame: CGRect(x: -1200, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: -1200, y: 0, width: 1440, height: 900),
+            backingScaleFactor: 2.0,
+            isMain: true
+        )
+        let stateProvider = FakeReceiptStateProvider(state: makeState(displays: [spanDisplay]))
+        let notifier = GridGeometryNotifier()
+        for _ in 0..<5 {
+            notifier.notifyGeometryChanged(reason: "test.init")
+        }
+
+        let lock = NSLock()
+        var posted: [(CGEventType, CGPoint)] = []
+        let prodSynth = InputSynthesizer(
+            eventPoster: { ev, _ in
+                lock.withLock { posted.append((ev.type, ev.location)) }
+            },
+            sleepFn: { _ in }
+        )
+
+        let handler = MessageHandler()
+        handler.inputSynthesizer = prodSynth
+        handler.inputStateProvider = stateProvider
+        handler.geometryNotifier = notifier
+        handler.finalizeRegistration()
+
+        let receipt = makeReceiptDict(
+            geometryRevision: 5,
+            displayUuid: "DISP-SPAN",
+            spaceId: 42,
+            sourceRectPt: ["x": -1200.0, "y": 0.0, "width": 1440.0, "height": 900.0],
+            imagePx: ["width": 2880.0, "height": 1800.0],
+            scale: 2.0,
+            redactions: [[
+                "rectPt": ["x": 1.0, "y": 0.0, "width": 100.0, "height": 100.0],
+                "tier": "hard",
+                "reason": "redacted-at-x-1"
+            ]]
+        )
+
+        let resp = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromX": from.x,
+            "fromY": from.y,
+            "toX": to.x,
+            "toY": to.y,
+            "steps": 12,
+            "receipt": receipt
+        ])
+
+        XCTAssertNil(resp.error, "drag strictly outside redaction must succeed: \(String(describing: resp.error))")
+
+        let events = lock.withLock { posted }
+        // mouseMoved + leftMouseDown + 12 leftMouseDragged + leftMouseUp = 15 events
+        XCTAssertEqual(events.count, 15)
+        for (idx, event) in events.enumerated() {
+            XCTAssertLessThan(event.1.x, 1.0, "event[\(idx)] (\(event.0)) must never hit redaction boundary x=1")
+        }
+        let dragEvents = events.filter { $0.0 == .leftMouseDragged }
+        XCTAssertEqual(dragEvents.count, 12)
+        XCTAssertEqual(dragEvents.last?.1.x, to.x, "final drag event must use exact destination x")
+        XCTAssertEqual(dragEvents.last?.1.y, to.y, "final drag event must use exact destination y")
+        XCTAssertEqual(events.last?.0, .leftMouseUp)
+        XCTAssertEqual(events.last?.1.x, to.x, "mouseUp must use exact destination x")
+    }
+
+    func testInterpolatedDragWaypointRoundingOntoRedactionRejectedBeforeMouseDown() {
+        let from = CGPoint(x: 0.0, y: 0.0)
+        let to = CGPoint(x: 10.0, y: 1.0)
+        let steps = 3
+
+        let waypoints = InputSynthesizer.dragWaypoints(from: from, to: to, steps: steps)
+        XCTAssertEqual(waypoints.count, 3)
+        let roundedWaypoint = waypoints[0]
+
+        // Place a redaction rect whose bottom-right corner is exactly the rounded step-1 waypoint.
+        // Because `10.0 * (1.0/3.0)` rounds down relative to `1.0 * (1.0/3.0)`, `roundedWaypoint`
+        // lies strictly above the exact mathematical line y = x/10, so the exact mathematical segment
+        // `from -> to` is strictly disjoint from `redactionRect`, while `waypoints[0]` lands on it.
+        let redactionRect = CGRect(
+            x: 0.0,
+            y: roundedWaypoint.y,
+            width: roundedWaypoint.x,
+            height: 10.0
+        )
+
+        XCTAssertFalse(ObserveReceiptGuard.rect(redactionRect, contains: from), "start point must be outside redaction")
+        XCTAssertFalse(ObserveReceiptGuard.rect(redactionRect, contains: to), "end point must be outside redaction")
+        XCTAssertFalse(
+            ObserveReceiptGuard.segment(from: from, to: to, intersects: redactionRect),
+            "exact mathematical segment must be disjoint from redactionRect to isolate waypoint rounding"
+        )
+        XCTAssertTrue(
+            ObserveReceiptGuard.rect(redactionRect, contains: roundedWaypoint),
+            "synthesized step-1 waypoint must land on redactionRect"
+        )
+
+        let primary = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        let stateProvider = FakeReceiptStateProvider(state: makeState(displays: [primary]))
+        let notifier = GridGeometryNotifier()
+        for _ in 0..<5 {
+            notifier.notifyGeometryChanged(reason: "test.init")
+        }
+
+        let lock = NSLock()
+        var posted: [(CGEventType, CGPoint)] = []
+        let prodSynth = InputSynthesizer(
+            eventPoster: { ev, _ in
+                lock.withLock { posted.append((ev.type, ev.location)) }
+            },
+            sleepFn: { _ in }
+        )
+
+        let handler = MessageHandler()
+        handler.inputSynthesizer = prodSynth
+        handler.inputStateProvider = stateProvider
+        handler.geometryNotifier = notifier
+        handler.finalizeRegistration()
+
+        let receipt = makeReceiptDict(
+            geometryRevision: 5,
+            displayUuid: "DISP-PRIMARY",
+            spaceId: 42,
+            redactions: [[
+                "rectPt": [
+                    "x": Double(redactionRect.origin.x),
+                    "y": Double(redactionRect.origin.y),
+                    "width": Double(redactionRect.size.width),
+                    "height": Double(redactionRect.size.height)
+                ],
+                "tier": "hard",
+                "reason": "rounded-waypoint-hit"
+            ]]
+        )
+
+        let resp = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromX": from.x,
+            "fromY": from.y,
+            "toX": to.x,
+            "toY": to.y,
+            "steps": steps,
+            "receipt": receipt
+        ])
+
+        XCTAssertEqual(
+            resp.error?.code,
+            -32002,
+            "interpolated drag waypoint rounding onto a redaction rect must fail closed with ERR_REDACTED_TARGET (-32002)"
+        )
+        XCTAssertTrue(
+            lock.withLock { posted.isEmpty },
+            "redacted waypoint must be caught BEFORE mouseMoved/mouseDown with ZERO posted events"
+        )
+    }
 }

@@ -143,13 +143,14 @@ extension MessageHandler {
             let button = MouseButton(rawValue: Self.string(params, "button") ?? "left") ?? .left
             let steps = Self.int(params, "steps") ?? 12
             let modifiers = Self.string(params, "modifiers")
+            let waypoints = receipt != nil ? InputSynthesizer.dragWaypoints(from: from, to: to, steps: steps) : []
             self.synthesize(
                 request,
                 completion,
                 focusing: Self.windowID(params),
                 reaching: { from },
                 receipt: receipt,
-                receiptTarget: .segment(from: from, to: to)
+                receiptTarget: .segment(from: from, to: to, waypoints: waypoints)
             ) { synth, _, freshnessCheck in
                 let flags = try parseModifierFlags(modifiers)
                 try synth.drag(from: from, to: to, button: button, steps: steps, flags: flags, freshnessCheck: freshnessCheck)
@@ -364,7 +365,8 @@ extension MessageHandler {
 
             var target: FocusTarget?
             if let windowID {
-                switch await Self.focusAndVerify(windowID) {
+                let focusVerifier = self.inputFocusVerifier ?? Self.focusAndVerify
+                switch await focusVerifier(windowID) {
                 case .success(let verified): target = verified
                 case .failure(let refusal):
                     refuse(refusal.reason)
@@ -429,12 +431,18 @@ extension MessageHandler {
             let frames = state.displays.compactMap { $0.frame }
             let liveGeometryNotifier = self.geometryNotifier
             let liveFreshnessProvider = self.inputFreshnessProvider
+            let liveStillFocusedCheck = self.inputStillFocusedCheck
             // displayFrames is only ever touched on the input queue.
             synthesizer.queue.async {
                 // Focus can move after the check above: during the queue hop, or while a
                 // long string is going out. The synthesizer asks this before every chunk.
                 let guarded: KeyGuard? = target.map { target in
-                    KeyGuard(pid: target.pid) { UIAutomation.checkFocus(pid: target.pid, window: target.window) == .held }
+                    KeyGuard(pid: target.pid) {
+                        if let liveStillFocusedCheck {
+                            return liveStillFocusedCheck(target)
+                        }
+                        return UIAutomation.checkFocus(pid: target.pid, window: target.window) == .held
+                    }
                 }
                 // A pointer event goes to whatever is on top, not to the window the caller
                 // was looking at; with a windowId the point must really reach that app.

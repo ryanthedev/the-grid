@@ -94,11 +94,11 @@ struct ObserveReceipt: Equatable, Sendable {
     }
 }
 
-/// Target geometry checked against `receipt.redactions`.
+/// Target geometry checked against `receipt.redactions` and `receipt.sourceRectPt`.
 enum ObserveReceiptTarget: Equatable, Sendable {
     case none
     case point(CGPoint)
-    case segment(from: CGPoint, to: CGPoint)
+    case segment(from: CGPoint, to: CGPoint, waypoints: [CGPoint] = [])
 }
 
 /// Per-display live freshness properties captured synchronously for ObserveReceipt
@@ -519,7 +519,7 @@ enum ObserveReceiptGuard {
                     )
                 }
             }
-        case .segment(let from, let to):
+        case .segment(let from, let to, let waypoints):
             guard from.x.isFinite, from.y.isFinite, to.x.isFinite, to.y.isFinite else {
                 throw ObserveReceiptError.invalidCoordinates("drag coordinates must be finite")
             }
@@ -533,6 +533,18 @@ enum ObserveReceiptGuard {
                     "drag end point (\(to.x), \(to.y)) is outside receipt sourceRectPt \(receipt.sourceRectPt)"
                 )
             }
+            for (index, waypoint) in waypoints.enumerated() {
+                guard waypoint.x.isFinite, waypoint.y.isFinite else {
+                    throw ObserveReceiptError.invalidCoordinates(
+                        "drag waypoint[\(index)] coordinates must be finite"
+                    )
+                }
+                guard halfOpenRect(receipt.sourceRectPt, contains: waypoint) else {
+                    throw ObserveReceiptError.invalidCoordinates(
+                        "drag waypoint[\(index)] (\(waypoint.x), \(waypoint.y)) is outside receipt sourceRectPt \(receipt.sourceRectPt)"
+                    )
+                }
+            }
             for redaction in receipt.redactions {
                 if rect(redaction.rectPt, contains: from)
                     || rect(redaction.rectPt, contains: to)
@@ -541,6 +553,17 @@ enum ObserveReceiptGuard {
                     throw ObserveReceiptError.redactedTarget(
                         "ERR_REDACTED_TARGET: drag segment (\(from.x), \(from.y))->(\(to.x), \(to.y)) intersects redacted region (\(detail))"
                     )
+                }
+                var prev = from
+                for (index, waypoint) in waypoints.enumerated() {
+                    if rect(redaction.rectPt, contains: waypoint)
+                        || segment(from: prev, to: waypoint, intersects: redaction.rectPt) {
+                        let detail = redaction.reason ?? redaction.tier ?? "redacted"
+                        throw ObserveReceiptError.redactedTarget(
+                            "ERR_REDACTED_TARGET: drag waypoint[\(index)] (\(waypoint.x), \(waypoint.y)) intersects redacted region (\(detail))"
+                        )
+                    }
+                    prev = waypoint
                 }
             }
         }
