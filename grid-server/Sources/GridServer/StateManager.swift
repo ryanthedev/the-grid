@@ -81,6 +81,10 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
     // MARK: - Properties
 
     private let freshnessStore = ObserveFreshnessStore()
+    // Tracks whether display or space refresh lookup failed so unrelated
+    // partial refreshes cannot un-invalidate freshness using stale cached state.
+    private var displaysFreshnessInvalidated = false
+    private var spacesFreshnessInvalidated = false
 
     private var state: WindowManagerState
     private let connectionID: Int32
@@ -269,6 +273,8 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
     // triggering real AX/SkyLight queries.
     func _test_setState(_ s: WindowManagerState) {
         state = s
+        displaysFreshnessInvalidated = false
+        spacesFreshnessInvalidated = false
         syncFreshnessSnapshotFromState()
     }
 
@@ -276,6 +282,33 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
     // in unit tests without calling real SkyLight APIs.
     func _test_applyDisplays(_ displays: [DisplayState]) {
         applyDisplays(displays)
+    }
+
+    // _test_refreshDisplays / _test_refreshDisplayCurrentSpaces / _test_refreshSpaces:
+    // exercise the production display/space refresh and lookup-failure invalidation
+    // paths deterministically in unit tests without calling live SkyLight APIs.
+    func _test_refreshDisplays(
+        managedDisplaysProvider: @escaping @Sendable () -> [String]?,
+        currentSpaceProvider: (@Sendable (String) -> UInt64)? = nil,
+        displayEnricher: (@Sendable (String, Int, Set<String>, UInt64) -> DisplayState)? = nil
+    ) {
+        refreshDisplays(
+            managedDisplaysProvider: managedDisplaysProvider,
+            currentSpaceProvider: currentSpaceProvider,
+            displayEnricher: displayEnricher
+        )
+    }
+
+    func _test_refreshDisplayCurrentSpaces(
+        currentSpaceProvider: @escaping @Sendable (String) -> UInt64
+    ) {
+        refreshDisplayCurrentSpaces(currentSpaceProvider: currentSpaceProvider)
+    }
+
+    func _test_refreshSpaces(
+        managedDisplaySpacesProvider: @escaping @Sendable () -> [NSDictionary]?
+    ) {
+        refreshSpaces(managedDisplaySpacesProvider: managedDisplaySpacesProvider)
     }
 
     /// Returns true if any display was added/removed or changed its frame,
@@ -301,7 +334,9 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
     }
 
     private func syncFreshnessSnapshotFromState() {
-        let nextDisplays = ObserveFreshnessSnapshot.buildDisplays(from: state)
+        let nextDisplays = (displaysFreshnessInvalidated || spacesFreshnessInvalidated)
+            ? [:]
+            : ObserveFreshnessSnapshot.buildDisplays(from: state)
         if let notifier = geometryNotifier {
             notifier.withCurrentRevision { [freshnessStore] currentRevision in
                 freshnessStore.publish(
@@ -315,6 +350,34 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
         }
     }
 
+    /// Immediately invalidate receipt freshness by bumping `geometryNotifier` and
+    /// publishing an empty freshness snapshot atomically under the revision lock so
+    /// any receipt-backed input fails closed with `-32003` (`ERR_STALE_RECEIPT`)
+    /// until a subsequent successful refresh restores authoritative state.
+    private func invalidateFreshness(
+        reason: String,
+        markDisplaysInvalid: Bool = false,
+        markSpacesInvalid: Bool = false
+    ) {
+        if markDisplaysInvalid {
+            displaysFreshnessInvalidated = true
+        }
+        if markSpacesInvalid {
+            spacesFreshnessInvalidated = true
+        }
+        if let notifier = geometryNotifier {
+            notifier.notifyGeometryChanged(reason: reason) { [freshnessStore] newRevision in
+                freshnessStore.publish(
+                    ObserveFreshnessSnapshot(displays: [:], geometryRevision: newRevision)
+                )
+            }
+        } else {
+            freshnessStore.publish(
+                ObserveFreshnessSnapshot(displays: [:], geometryRevision: nil)
+            )
+        }
+    }
+
     /// Publish an updated `ObserveFreshnessSnapshot` ONLY when display geometry
     /// (frame, visibleFrame, scale), display membership, or active space actually
     /// changed. Increments `geometryNotifier` atomically under the same lock as
@@ -322,15 +385,22 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
     /// display/space snapshot paired with the pre-update revision.
     private func publishFreshnessIfChanged(
         reason: String,
-        bumpRevisionIfHadDisplays: Bool = true
+        bumpRevisionIfHadDisplays: Bool = true,
+        forceBump: Bool = false
     ) {
+        // Never un-invalidate freshness from stale cached displays while a display
+        // or space refresh lookup is still in an invalidated state.
+        guard !displaysFreshnessInvalidated, !spacesFreshnessInvalidated else {
+            return
+        }
+
         let nextDisplays = ObserveFreshnessSnapshot.buildDisplays(from: state)
         let previousSnapshot = freshnessStore.snapshot()
         guard previousSnapshot.displays != nextDisplays else {
             return
         }
 
-        let shouldBump = bumpRevisionIfHadDisplays && !previousSnapshot.displays.isEmpty
+        let shouldBump = forceBump || (bumpRevisionIfHadDisplays && !previousSnapshot.displays.isEmpty)
         if shouldBump, let notifier = geometryNotifier {
             notifier.notifyGeometryChanged(reason: reason) { [freshnessStore] newRevision in
                 freshnessStore.publish(
@@ -351,8 +421,10 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
     }
 
     private func applyDisplays(_ displays: [DisplayState]) {
+        let wasInvalidated = displaysFreshnessInvalidated
+        displaysFreshnessInvalidated = false
         state.displays = displays
-        publishFreshnessIfChanged(reason: "display.reconfigured")
+        publishFreshnessIfChanged(reason: "display.reconfigured", forceBump: wasInvalidated)
     }
 
     // FIX 2 / DW-D4 test seams: drive the actor-isolated removal tombstone +
@@ -715,13 +787,27 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
         jlog("app.refresh", data: ["count": applications.count])
     }
 
-    private func refreshDisplays() {
-        guard let displaysArray = SLSCopyManagedDisplays(connectionID) else {
-            jlog("warn.dsp", msg: "failed to get displays")
-            return
+    private func refreshDisplays(
+        managedDisplaysProvider: (() -> [String]?)? = nil,
+        currentSpaceProvider: ((String) -> UInt64)? = nil,
+        displayEnricher: ((String, Int, Set<String>, UInt64) -> DisplayState)? = nil
+    ) {
+        let displayUUIDs: [String]
+        if let managedDisplaysProvider {
+            guard let provided = managedDisplaysProvider() else {
+                jlog("warn.dsp", msg: "failed to get displays")
+                invalidateFreshness(reason: "display.refresh.failed", markDisplaysInvalid: true)
+                return
+            }
+            displayUUIDs = provided
+        } else {
+            guard let displaysArray = SLSCopyManagedDisplays(connectionID) else {
+                jlog("warn.dsp", msg: "failed to get displays")
+                invalidateFreshness(reason: "display.refresh.failed", markDisplaysInvalid: true)
+                return
+            }
+            displayUUIDs = cfArrayToSwiftArray(displaysArray)
         }
-
-        let displayUUIDs: [String] = cfArrayToSwiftArray(displaysArray)
 
         // #63s: SLS managed-display order and NSScreen.screens order diverge
         // (confirmed: two stacked externals swapped on ska and vana), so
@@ -737,18 +823,27 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
             ])
         }
 
+        let lookupSpace = currentSpaceProvider ?? { [connectionID] uuid in
+            SLSManagedDisplayGetCurrentSpace(connectionID, uuid as CFString)
+        }
+        let slsUUIDSet = Set(displayUUIDs)
         var displays: [DisplayState] = []
         for (index, displayUUID) in displayUUIDs.enumerated() {
-            let currentSpaceID = SLSManagedDisplayGetCurrentSpace(connectionID, displayUUID as CFString)
+            let currentSpaceID = lookupSpace(displayUUID)
 
             // Enrich display with comprehensive information from NSScreen/CGDisplay
-            let display = DisplayInfoHelper.enrichDisplayInfo(
-                uuid: displayUUID,
-                screenIndex: index,
-                slsUUIDs: Set(displayUUIDs),
-                currentSpaceID: currentSpaceID,
-                spaces: []  // Will be populated in refreshSpaces
-            )
+            let display: DisplayState
+            if let displayEnricher {
+                display = displayEnricher(displayUUID, index, slsUUIDSet, currentSpaceID)
+            } else {
+                display = DisplayInfoHelper.enrichDisplayInfo(
+                    uuid: displayUUID,
+                    screenIndex: index,
+                    slsUUIDs: slsUUIDSet,
+                    currentSpaceID: currentSpaceID,
+                    spaces: []  // Will be populated in refreshSpaces
+                )
+            }
             displays.append(display)
         }
 
@@ -758,26 +853,59 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
 
     /// Refresh currentSpaceID for all displays without doing a full display refresh
     /// This is called on space change to get fresh space IDs
-    private func refreshDisplayCurrentSpaces() {
+    private func refreshDisplayCurrentSpaces(
+        currentSpaceProvider: ((String) -> UInt64)? = nil
+    ) {
+        guard !state.displays.isEmpty else {
+            invalidateFreshness(reason: "space.refresh.empty_displays")
+            return
+        }
+        let lookupSpace = currentSpaceProvider ?? { [connectionID] uuid in
+            SLSManagedDisplayGetCurrentSpace(connectionID, uuid as CFString)
+        }
+        var anySpaceLookupFailed = false
         for i in 0..<state.displays.count {
             let uuid = state.displays[i].uuid
-            let newSpaceID = SLSManagedDisplayGetCurrentSpace(connectionID, uuid as CFString)
+            let newSpaceID = lookupSpace(uuid)
             state.displays[i].currentSpaceID = newSpaceID
+            if newSpaceID == 0 {
+                anySpaceLookupFailed = true
+            }
         }
-        publishFreshnessIfChanged(reason: "space.changed")
+        if anySpaceLookupFailed {
+            jlog("warn.spc", msg: "failed to resolve current space for one or more displays")
+        }
+        // If spaces freshness was invalidated by a prior failed refreshSpaces,
+        // only clear it when all display currentSpaceIDs resolved cleanly.
+        let wasInvalidated = spacesFreshnessInvalidated
+        if !anySpaceLookupFailed {
+            spacesFreshnessInvalidated = false
+        }
+        publishFreshnessIfChanged(reason: "space.changed", forceBump: wasInvalidated && !anySpaceLookupFailed)
     }
 
-    private func refreshSpaces() {
-        guard let spacesArray = SLSCopyManagedDisplaySpaces(connectionID) else {
-            jlog("warn.spc", msg: "failed to get spaces")
-            return
+    private func refreshSpaces(
+        managedDisplaySpacesProvider: (() -> [NSDictionary]?)? = nil
+    ) {
+        let displayInfos: [NSDictionary]
+        if let managedDisplaySpacesProvider {
+            guard let provided = managedDisplaySpacesProvider() else {
+                jlog("warn.spc", msg: "failed to get spaces")
+                invalidateFreshness(reason: "spaces.refresh.failed", markSpacesInvalid: true)
+                return
+            }
+            displayInfos = provided
+        } else {
+            guard let spacesArray = SLSCopyManagedDisplaySpaces(connectionID) else {
+                jlog("warn.spc", msg: "failed to get spaces")
+                invalidateFreshness(reason: "spaces.refresh.failed", markSpacesInvalid: true)
+                return
+            }
+            displayInfos = cfArrayToSwiftArray(spacesArray)
         }
 
         var spaces: [String: SpaceState] = [:]
         var displaySpaces: [String: [UInt64]] = [:]  // Track spaces per display
-
-        // Parse the spaces array
-        let displayInfos: [NSDictionary] = cfArrayToSwiftArray(spacesArray)
 
         for displayInfo in displayInfos {
             guard let displayUUID = displayInfo["Display Identifier"] as? String,
@@ -829,8 +957,10 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
             }
         }
 
+        let wasInvalidated = spacesFreshnessInvalidated
+        spacesFreshnessInvalidated = false
         state.spaces = spaces
-        publishFreshnessIfChanged(reason: "spaces.refreshed")
+        publishFreshnessIfChanged(reason: "spaces.refreshed", forceBump: wasInvalidated)
         jlog("spc.refresh", data: ["count": spaces.count])
     }
 

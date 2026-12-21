@@ -19,6 +19,7 @@ enum InputError: Error, CustomStringConvertible {
     case badKeyCombo(String)
     case eventFailed(String)
     case focusLost(posted: Int)
+    case receiptStale(posted: Int)
 
     var description: String {
         switch self {
@@ -27,6 +28,7 @@ enum InputError: Error, CustomStringConvertible {
         case .badKeyCombo(let s): return "Unknown key combo '\(s)'"
         case .eventFailed(let s): return "Could not create \(s) event"
         case .focusLost(let posted): return "the target window lost keyboard focus; stopped after \(posted) of the requested characters or presses"
+        case .receiptStale(let posted): return "ERR_STALE_RECEIPT: observe receipt became stale during input synthesis; stopped after \(posted) step(s)"
         }
     }
 }
@@ -127,11 +129,11 @@ protocol InputSynthesizing: AnyObject, Sendable {
     var displayFrames: [CGRect] { get set }
     func position() -> CGPoint
     func move(to point: CGPoint) throws
-    func click(at point: CGPoint?, button: MouseButton, count: Int, flags: CGEventFlags) throws -> CGPoint
-    func drag(from: CGPoint, to: CGPoint, button: MouseButton, steps: Int, flags: CGEventFlags) throws
-    func scroll(at point: CGPoint?, dx: Int, dy: Int, flags: CGEventFlags) throws -> CGPoint
-    func type(_ text: String, stillFocused: (() -> Bool)?, pid: pid_t?) throws
-    func press(_ combo: KeyCombo, count: Int, stillFocused: (() -> Bool)?, pid: pid_t?) throws
+    func click(at point: CGPoint?, button: MouseButton, count: Int, flags: CGEventFlags, freshnessCheck: (() -> Bool)?) throws -> CGPoint
+    func drag(from: CGPoint, to: CGPoint, button: MouseButton, steps: Int, flags: CGEventFlags, freshnessCheck: (() -> Bool)?) throws
+    func scroll(at point: CGPoint?, dx: Int, dy: Int, flags: CGEventFlags, freshnessCheck: (() -> Bool)?) throws -> CGPoint
+    func type(_ text: String, stillFocused: (() -> Bool)?, pid: pid_t?, freshnessCheck: (() -> Bool)?) throws
+    func press(_ combo: KeyCombo, count: Int, stillFocused: (() -> Bool)?, pid: pid_t?, freshnessCheck: (() -> Bool)?) throws
 }
 
 final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
@@ -184,11 +186,23 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
         sleep(settle)
     }
 
-    func click(at point: CGPoint?, button: MouseButton = .left, count: Int = 1, flags: CGEventFlags = []) throws -> CGPoint {
+    func click(
+        at point: CGPoint?,
+        button: MouseButton = .left,
+        count: Int = 1,
+        flags: CGEventFlags = [],
+        freshnessCheck: (() -> Bool)? = nil
+    ) throws -> CGPoint {
         let target = point ?? position()
+        if let freshnessCheck, !freshnessCheck() {
+            throw InputError.receiptStale(posted: 0)
+        }
         try move(to: target)
         let clicks = min(max(count, 1), Self.maxRepeat)
         for n in 1...clicks {
+            if let freshnessCheck, !freshnessCheck() {
+                throw InputError.receiptStale(posted: n - 1)
+            }
             try post(button.down, at: target, button: button, clickState: n, flags: flags)
             sleep(settle)
             try post(button.up, at: target, button: button, clickState: n, flags: flags)
@@ -197,20 +211,47 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
         return target
     }
 
-    func drag(from: CGPoint, to: CGPoint, button: MouseButton = .left, steps: Int = 12, flags: CGEventFlags = []) throws {
+    func drag(
+        from: CGPoint,
+        to: CGPoint,
+        button: MouseButton = .left,
+        steps: Int = 12,
+        flags: CGEventFlags = [],
+        freshnessCheck: (() -> Bool)? = nil
+    ) throws {
         try checkOnScreen(from)
         try checkOnScreen(to)
+        if let freshnessCheck, !freshnessCheck() {
+            throw InputError.receiptStale(posted: 0)
+        }
         try move(to: from)
+        if let freshnessCheck, !freshnessCheck() {
+            throw InputError.receiptStale(posted: 0)
+        }
         try post(button.down, at: from, button: button, clickState: 1, flags: flags)
+        var lastValidPoint = from
         sleep(settle * 3)
         let n = min(max(steps, 1), Self.maxDragSteps)
         for i in 1...n {
+            if let freshnessCheck, !freshnessCheck() {
+                // Button is currently held down: immediately post a matching mouseUp
+                // release at the last valid point so the button is never left stuck down.
+                try? post(button.up, at: lastValidPoint, button: button, clickState: 1, flags: flags)
+                sleep(settle)
+                throw InputError.receiptStale(posted: i - 1)
+            }
             let t = CGFloat(i) / CGFloat(n)
             let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
             try post(button.dragged, at: p, button: button, clickState: 1, flags: flags)
+            lastValidPoint = p
             sleep(dragStepDelay)
         }
         sleep(settle * 3)
+        if let freshnessCheck, !freshnessCheck() {
+            try? post(button.up, at: lastValidPoint, button: button, clickState: 1, flags: flags)
+            sleep(settle)
+            throw InputError.receiptStale(posted: n)
+        }
         try post(button.up, at: to, button: button, clickState: 1, flags: flags)
         sleep(settle)
     }
@@ -243,9 +284,21 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
 
     /// Positive dy scrolls content up (wheel toward the user is negative),
     /// matching the sign CGEvent uses.
-    func scroll(at point: CGPoint?, dx: Int, dy: Int, flags: CGEventFlags = []) throws -> CGPoint {
+    func scroll(
+        at point: CGPoint?,
+        dx: Int,
+        dy: Int,
+        flags: CGEventFlags = [],
+        freshnessCheck: (() -> Bool)? = nil
+    ) throws -> CGPoint {
         let target = point ?? position()
+        if let freshnessCheck, !freshnessCheck() {
+            throw InputError.receiptStale(posted: 0)
+        }
         try move(to: target)
+        if let freshnessCheck, !freshnessCheck() {
+            throw InputError.receiptStale(posted: 0)
+        }
         let ev = try makeScrollEvent(at: target, dx: dx, dy: dy, flags: flags)
         send(ev)
         sleep(settle)
@@ -256,20 +309,28 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
 
     /// Type literal text. Modifier flags are cleared so text never becomes a
     /// shortcut; use `press` for chords.
-    /// `stillFocused` is asked before every chunk; once it says no, nothing
-    /// further is posted and the error reports how much already went out.
+    /// `stillFocused` and `freshnessCheck` are asked before every chunk; once
+    /// either says no, nothing further is posted and the error reports how much
+    /// already went out.
     /// With `pid`, events are delivered straight to that process instead of
     /// to whichever app is frontmost when the window server dequeues them, so
     /// focus stolen by another app between the check and delivery cannot
     /// redirect a chunk.
-    func type(_ text: String, stillFocused: (() -> Bool)? = nil, pid: pid_t? = nil) throws {
+    func type(
+        _ text: String,
+        stillFocused: (() -> Bool)? = nil,
+        pid: pid_t? = nil,
+        freshnessCheck: (() -> Bool)? = nil
+    ) throws {
         let units = Array(text.utf16)
         // keyboardSetUnicodeString accepts at most 20 UTF-16 units per event. Guarded typing uses
-        // 5: focus is checked before every chunk, and a window of the same app that steals focus
-        // between the check and delivery can receive one chunk, so the chunk is the size of the leak.
-        let size = stillFocused == nil ? 20 : 5
+        // 5: focus/freshness is checked before every chunk, and a window of the same app that
+        // steals focus between the check and delivery can receive one chunk, so the chunk is the
+        // size of the leak.
+        let size = (stillFocused == nil && freshnessCheck == nil) ? 20 : 5
         var i = 0
         while i < units.count {
+            if let freshnessCheck, !freshnessCheck() { throw InputError.receiptStale(posted: i) }
             if let stillFocused, !stillFocused() { throw InputError.focusLost(posted: i) }
             var end = min(i + size, units.count)
             // Never split a surrogate pair across two events.
@@ -290,8 +351,15 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
         }
     }
 
-    func press(_ combo: KeyCombo, count: Int = 1, stillFocused: (() -> Bool)? = nil, pid: pid_t? = nil) throws {
+    func press(
+        _ combo: KeyCombo,
+        count: Int = 1,
+        stillFocused: (() -> Bool)? = nil,
+        pid: pid_t? = nil,
+        freshnessCheck: (() -> Bool)? = nil
+    ) throws {
         for n in 0..<min(max(count, 1), Self.maxRepeat) {
+            if let freshnessCheck, !freshnessCheck() { throw InputError.receiptStale(posted: n) }
             if let stillFocused, !stillFocused() { throw InputError.focusLost(posted: n) }
             for down in [true, false] {
                 guard let ev = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(combo.keyCode), keyDown: down) else {

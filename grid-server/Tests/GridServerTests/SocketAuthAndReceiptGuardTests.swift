@@ -79,7 +79,10 @@ private final class FakeInputSynthesizer: InputSynthesizing, @unchecked Sendable
         }
     }
 
-    func click(at point: CGPoint?, button: MouseButton, count: Int, flags: CGEventFlags) throws -> CGPoint {
+    func click(at point: CGPoint?, button: MouseButton, count: Int, flags: CGEventFlags, freshnessCheck: (() -> Bool)? = nil) throws -> CGPoint {
+        if let freshnessCheck, !freshnessCheck() {
+            throw InputError.receiptStale(posted: 0)
+        }
         let resolved = point ?? currentPosition
         lock.withLock {
             _currentPosition = resolved
@@ -88,14 +91,20 @@ private final class FakeInputSynthesizer: InputSynthesizing, @unchecked Sendable
         return resolved
     }
 
-    func drag(from: CGPoint, to: CGPoint, button: MouseButton, steps: Int, flags: CGEventFlags) throws {
+    func drag(from: CGPoint, to: CGPoint, button: MouseButton, steps: Int, flags: CGEventFlags, freshnessCheck: (() -> Bool)? = nil) throws {
+        if let freshnessCheck, !freshnessCheck() {
+            throw InputError.receiptStale(posted: 0)
+        }
         lock.withLock {
             _currentPosition = to
             _actions.append(.drag(from, to, button, steps))
         }
     }
 
-    func scroll(at point: CGPoint?, dx: Int, dy: Int, flags: CGEventFlags) throws -> CGPoint {
+    func scroll(at point: CGPoint?, dx: Int, dy: Int, flags: CGEventFlags, freshnessCheck: (() -> Bool)? = nil) throws -> CGPoint {
+        if let freshnessCheck, !freshnessCheck() {
+            throw InputError.receiptStale(posted: 0)
+        }
         let resolved = point ?? currentPosition
         lock.withLock {
             _currentPosition = resolved
@@ -104,13 +113,19 @@ private final class FakeInputSynthesizer: InputSynthesizing, @unchecked Sendable
         return resolved
     }
 
-    func type(_ text: String, stillFocused: (() -> Bool)?, pid: pid_t?) throws {
+    func type(_ text: String, stillFocused: (() -> Bool)?, pid: pid_t?, freshnessCheck: (() -> Bool)? = nil) throws {
+        if let freshnessCheck, !freshnessCheck() {
+            throw InputError.receiptStale(posted: 0)
+        }
         lock.withLock {
             _actions.append(.type(text))
         }
     }
 
-    func press(_ combo: KeyCombo, count: Int, stillFocused: (() -> Bool)?, pid: pid_t?) throws {
+    func press(_ combo: KeyCombo, count: Int, stillFocused: (() -> Bool)?, pid: pid_t?, freshnessCheck: (() -> Bool)? = nil) throws {
+        if let freshnessCheck, !freshnessCheck() {
+            throw InputError.receiptStale(posted: 0)
+        }
         lock.withLock {
             _actions.append(.press(combo, count))
         }
@@ -523,6 +538,64 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 1.0) { stateLock.withLock { sawRejectLog } }, "must log sock.auth.reject")
         XCTAssertTrue(server.getClientSockets().isEmpty)
         XCTAssertFalse(stateLock.withLock { handlerInvoked })
+    }
+
+    func testZeroByteUnauthorizedPeerClosesImmediatelyBeforeReadingAnyBytes() throws {
+        let cases: [(String, SocketServer.PeerAuthenticator)] = [
+            ("uid_mismatch", { _ in .resolved(uid: geteuid() &+ 99, gid: getegid(), pid: getpid()) }),
+            ("getpeereid_failed", { _ in .getpeereidFailed(errno: EPERM, pid: getpid()) }),
+            ("non_positive_pid", { _ in .resolved(uid: geteuid(), gid: getegid(), pid: 0) })
+        ]
+
+        for (label, authenticator) in cases {
+            let path = makeTempSocketPath()
+            let handler = MessageHandler()
+            let stateLock = NSLock()
+            var handlerInvoked = false
+            var sawRejectLog = false
+
+            handler.register(method: "test.ping") { req, completion in
+                stateLock.withLock { handlerInvoked = true }
+                completion(Response(id: req.id, result: AnyCodable(["pong": true])))
+            }
+            handler.finalizeRegistration()
+
+            let prevObserver = JSONLogger.shared._test_observer
+            JSONLogger.shared._test_observer = { ev in
+                if ev == "sock.auth.reject" {
+                    stateLock.withLock { sawRejectLog = true }
+                }
+            }
+            defer { JSONLogger.shared._test_observer = prevObserver }
+
+            let server = SocketServer(
+                socketPath: path,
+                sendTimeout: 0.5,
+                peerAuthenticator: authenticator
+            )
+            server.messageHandler = handler
+            try server.start()
+            defer { server.stop() }
+
+            // Connect and send ZERO bytes: server must reject & close immediately during accept
+            // without waiting to read any bytes from the peer.
+            let client = try connectClient(to: path)
+            defer { close(client) }
+
+            assertPeerRejectedByClose(client, timeout: 1.0)
+            XCTAssertTrue(
+                waitUntil(timeout: 1.0) { stateLock.withLock { sawRejectLog } },
+                "\(label): zero-byte unauthorized peer must log sock.auth.reject"
+            )
+            XCTAssertTrue(
+                server.getClientSockets().isEmpty,
+                "\(label): zero-byte unauthorized peer must not be registered"
+            )
+            XCTAssertFalse(
+                stateLock.withLock { handlerInvoked },
+                "\(label): zero-byte unauthorized peer must produce zero handler invocations"
+            )
+        }
     }
 
     // MARK: - 2. Coordinate Rosetta Stone Translation (Retina 2x & Negative-Origin Displays)
@@ -2584,5 +2657,327 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
         ])
         XCTAssertNil(omittedResp.error, "omitted coordinates on receipt-backed click must pin current cursor")
         XCTAssertEqual(synth.actions, [.click(CGPoint(x: 200, y: 200), .left, 1)])
+    }
+
+    // MARK: - 9. Display/Space Refresh Lookup Failure Invalidation & Mid-Synthesis Revalidation
+
+    func testDisplayAndSpaceRefreshLookupFailureInvalidatesFreshness() async {
+        let previousState = await StateManager.shared.getState()
+        let notifier = GridGeometryNotifier()
+        for _ in 0..<5 {
+            notifier.notifyGeometryChanged(reason: "test.init")
+        }
+
+        let primary = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        await StateManager.shared.setGeometryNotifier(notifier)
+        await StateManager.shared._test_setState(makeState(displays: [primary]))
+
+        let handler = MessageHandler()
+        let synth = FakeInputSynthesizer()
+        handler.inputSynthesizer = synth
+        handler.inputStateProvider = StateManager.shared
+        handler.geometryNotifier = notifier
+        handler.finalizeRegistration()
+
+        // 1. Display refresh lookup failure (SLSCopyManagedDisplays returns nil) MUST immediately
+        //    bump geometryRevision and publish an empty freshness snapshot so receipt-backed input
+        //    fails closed with -32003 and synthesizes zero input.
+        await StateManager.shared._test_refreshDisplays(managedDisplaysProvider: { nil })
+        let revAfterDisplayFail = notifier.currentRevision
+        let snapAfterDisplayFail = StateManager.shared.currentFreshnessSnapshot()
+
+        // Even if refreshSpaces runs right after (as in handleDisplayConfigurationChanged),
+        // it must NOT un-invalidate freshness using stale cached state.displays.
+        let makeSpaceInfos: @Sendable () -> [NSDictionary] = {
+            [[
+                "Display Identifier": "DISP-PRIMARY",
+                "Spaces": [
+                    ["ManagedSpaceID": NSNumber(value: UInt64(42)), "uuid": "SPACE-42", "type": NSNumber(value: Int32(0))]
+                ]
+            ] as NSDictionary]
+        }
+        await StateManager.shared._test_refreshSpaces(managedDisplaySpacesProvider: makeSpaceInfos)
+        let snapAfterSubsequentSpaceRefresh = StateManager.shared.currentFreshnessSnapshot()
+
+        let receiptOldRev = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        let oldRevResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 200, "y": 200, "receipt": receiptOldRev
+        ])
+        let receiptBumpedRev = makeReceiptDict(geometryRevision: revAfterDisplayFail, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        let bumpedRevResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 200, "y": 200, "receipt": receiptBumpedRev
+        ])
+        let actionsWhileDisplayInvalid = synth.actions
+
+        // 2. Subsequent successful refreshDisplays restores authoritative state and bumps revision.
+        await StateManager.shared._test_refreshDisplays(
+            managedDisplaysProvider: { ["DISP-PRIMARY"] },
+            currentSpaceProvider: { _ in 42 },
+            displayEnricher: { uuid, _, _, currentSpaceID in
+                self.makePrimaryDisplay(uuid: uuid, spaceID: currentSpaceID)
+            }
+        )
+        let revAfterRecovery = notifier.currentRevision
+        let snapAfterRecovery = StateManager.shared.currentFreshnessSnapshot()
+
+        let recoveredResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 200, "y": 200,
+            "receipt": makeReceiptDict(geometryRevision: revAfterRecovery, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        ])
+
+        // 3. Space refresh lookup failure (SLSCopyManagedDisplaySpaces returns nil) also invalidates freshness.
+        await StateManager.shared._test_refreshSpaces(managedDisplaySpacesProvider: { nil })
+        let revAfterSpacesFail = notifier.currentRevision
+        let snapAfterSpacesFail = StateManager.shared.currentFreshnessSnapshot()
+
+        let spacesFailResp = dispatchRPC(handler, method: "input.mouse.move", params: [
+            "x": 250, "y": 250,
+            "receipt": makeReceiptDict(geometryRevision: revAfterSpacesFail, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        ])
+
+        // 4. Restore spaces cleanly, then verify refreshDisplayCurrentSpaces returning 0 fails closed.
+        await StateManager.shared._test_refreshSpaces(managedDisplaySpacesProvider: makeSpaceInfos)
+        let revBeforeSpaceZero = notifier.currentRevision
+        await StateManager.shared._test_refreshDisplayCurrentSpaces(currentSpaceProvider: { _ in 0 })
+        let revAfterSpaceZero = notifier.currentRevision
+        let snapAfterSpaceZero = StateManager.shared.currentFreshnessSnapshot()
+
+        let spaceZeroResp = dispatchRPC(handler, method: "input.mouse.scroll", params: [
+            "x": 200, "y": 200, "dy": -5,
+            "receipt": makeReceiptDict(geometryRevision: revAfterSpaceZero, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        ])
+        let totalActions = synth.actions
+
+        // Restore shared singleton synchronously before assertions.
+        await StateManager.shared.setGeometryNotifier(nil)
+        await StateManager.shared._test_setState(previousState)
+
+        XCTAssertEqual(revAfterDisplayFail, 6, "display refresh failure must immediately bump geometryRevision")
+        XCTAssertTrue(snapAfterDisplayFail.displays.isEmpty, "display refresh failure must publish empty invalidated snapshot")
+        XCTAssertEqual(snapAfterDisplayFail.geometryRevision, 6)
+        XCTAssertTrue(snapAfterSubsequentSpaceRefresh.displays.isEmpty, "refreshSpaces must not un-invalidate display refresh failure")
+        XCTAssertEqual(oldRevResp.error?.code, -32003, "receipt from before display failure must fail closed with -32003")
+        XCTAssertEqual(bumpedRevResp.error?.code, -32003, "receipt with bumped revision during display failure must fail closed with -32003")
+        XCTAssertTrue(actionsWhileDisplayInvalid.isEmpty, "display lookup failure must synthesize ZERO input")
+
+        XCTAssertEqual(revAfterRecovery, 7, "recovery refreshDisplays must bump revision cleanly")
+        XCTAssertEqual(snapAfterRecovery.displays["DISP-PRIMARY"]?.activeSpaceID, 42)
+        XCTAssertNil(recoveredResp.error, "receipt matching recovered revision must succeed")
+
+        XCTAssertEqual(revAfterSpacesFail, 8, "refreshSpaces failure must bump geometryRevision")
+        XCTAssertTrue(snapAfterSpacesFail.displays.isEmpty, "refreshSpaces failure must publish empty invalidated snapshot")
+        XCTAssertEqual(spacesFailResp.error?.code, -32003, "receipt during spaces refresh failure must fail closed with -32003")
+
+        XCTAssertEqual(revAfterSpaceZero, revBeforeSpaceZero + 1, "currentSpaceID lookup failure (0) must bump geometryRevision")
+        XCTAssertNil(snapAfterSpaceZero.displays["DISP-PRIMARY"]?.activeSpaceID)
+        XCTAssertEqual(spaceZeroResp.error?.code, -32003, "receipt after currentSpaceID==0 lookup failure must fail closed with -32003")
+        XCTAssertEqual(totalActions, [.click(CGPoint(x: 200, y: 200), .left, 1)], "only the recovered click should have synthesized")
+    }
+
+    func testMidDragFreshnessStaleHaltsEarlyAndPostsMatchingMouseUpRelease() {
+        let primary = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        let stateProvider = FakeReceiptStateProvider(state: makeState(displays: [primary]))
+        let notifier = GridGeometryNotifier()
+        for _ in 0..<5 {
+            notifier.notifyGeometryChanged(reason: "test.init")
+        }
+
+        let lock = NSLock()
+        var posted: [(CGEventType, CGPoint)] = []
+        var dragEventsSeen = 0
+
+        let prodSynth = InputSynthesizer(
+            eventPoster: { ev, _ in
+                let shouldAdvance: Bool = lock.withLock {
+                    posted.append((ev.type, ev.location))
+                    if ev.type == .leftMouseDragged {
+                        dragEventsSeen += 1
+                        return dragEventsSeen == 2
+                    }
+                    return false
+                }
+                if shouldAdvance {
+                    // Advance geometryRevision mid-drag after step 2 of 6.
+                    notifier.notifyGeometryChanged(reason: "test.mid.drag.stale")
+                }
+            },
+            sleepFn: { _ in }
+        )
+
+        let handler = MessageHandler()
+        handler.inputSynthesizer = prodSynth
+        handler.inputStateProvider = stateProvider
+        handler.geometryNotifier = notifier
+        handler.finalizeRegistration()
+
+        let receipt = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        let resp = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromX": 100,
+            "fromY": 100,
+            "toX": 400,
+            "toY": 400,
+            "steps": 6,
+            "receipt": receipt
+        ])
+
+        XCTAssertEqual(resp.error?.code, -32003, "mid-drag revision change MUST return ERR_STALE_RECEIPT (-32003)")
+
+        let events = lock.withLock { posted }
+        // Expected: mouseMoved(from), leftMouseDown(from), dragged(step 1), dragged(step 2), leftMouseUp(step 2)
+        XCTAssertEqual(events.map(\.0), [
+            .mouseMoved,
+            .leftMouseDown,
+            .leftMouseDragged,
+            .leftMouseDragged,
+            .leftMouseUp
+        ], "mid-drag staleness must halt further drag steps and immediately release leftMouseUp")
+
+        if events.count == 5 {
+            // Step 2 of 6 from (100,100) to (400,400) is (200,200).
+            let lastValid = CGPoint(x: 200, y: 200)
+            XCTAssertEqual(events[3].1.x, lastValid.x, accuracy: 0.001)
+            XCTAssertEqual(events[3].1.y, lastValid.y, accuracy: 0.001)
+            XCTAssertEqual(events[4].1.x, lastValid.x, accuracy: 0.001, "mouseUp release must occur at last valid drag point")
+            XCTAssertEqual(events[4].1.y, lastValid.y, accuracy: 0.001, "mouseUp release must occur at last valid drag point")
+        }
+
+        // Also test becoming stale immediately after mouseDown (before step 1):
+        // must post matching mouseUp at `from` and ZERO drag events.
+        lock.withLock {
+            posted.removeAll()
+            dragEventsSeen = 0
+        }
+        let revForDownStale = notifier.currentRevision
+        let downLock = NSLock()
+        var downEvents: [(CGEventType, CGPoint)] = []
+        let downStaleSynth = InputSynthesizer(
+            eventPoster: { ev, _ in
+                downLock.withLock { downEvents.append((ev.type, ev.location)) }
+                if ev.type == .leftMouseDown {
+                    notifier.notifyGeometryChanged(reason: "test.after.mousedown.stale")
+                }
+            },
+            sleepFn: { _ in }
+        )
+        handler.inputSynthesizer = downStaleSynth
+
+        let downResp = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromX": 120,
+            "fromY": 140,
+            "toX": 420,
+            "toY": 440,
+            "steps": 6,
+            "receipt": makeReceiptDict(geometryRevision: revForDownStale, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        ])
+        XCTAssertEqual(downResp.error?.code, -32003)
+        let capturedDown = downLock.withLock { downEvents }
+        XCTAssertEqual(capturedDown.map(\.0), [.mouseMoved, .leftMouseDown, .leftMouseUp])
+        if capturedDown.count == 3 {
+            XCTAssertEqual(capturedDown[2].1.x, 120, accuracy: 0.001, "mouseUp release must occur at drag origin when stale before step 1")
+            XCTAssertEqual(capturedDown[2].1.y, 140, accuracy: 0.001)
+        }
+    }
+
+    func testMidMultiClickAndMidTypeFreshnessStaleHaltEarlyWith32003() {
+        let primary = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        let stateProvider = FakeReceiptStateProvider(state: makeState(displays: [primary]))
+        let notifier = GridGeometryNotifier()
+        for _ in 0..<5 {
+            notifier.notifyGeometryChanged(reason: "test.init")
+        }
+
+        // 1. Multi-click (count=4): become stale right after click 1's mouseUp.
+        let clickLock = NSLock()
+        var clickEvents: [CGEventType] = []
+        let clickSynth = InputSynthesizer(
+            eventPoster: { ev, _ in
+                let shouldAdvance: Bool = clickLock.withLock {
+                    clickEvents.append(ev.type)
+                    return ev.type == .leftMouseUp && clickEvents.filter { $0 == .leftMouseUp }.count == 1
+                }
+                if shouldAdvance {
+                    notifier.notifyGeometryChanged(reason: "test.mid.multiclick.stale")
+                }
+            },
+            sleepFn: { _ in }
+        )
+
+        let handler = MessageHandler()
+        handler.inputSynthesizer = clickSynth
+        handler.inputStateProvider = stateProvider
+        handler.geometryNotifier = notifier
+        handler.finalizeRegistration()
+
+        let clickResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 200,
+            "y": 200,
+            "count": 4,
+            "receipt": makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        ])
+        XCTAssertEqual(clickResp.error?.code, -32003, "mid-multi-click revision change must fail closed with -32003")
+        XCTAssertEqual(
+            clickLock.withLock { clickEvents },
+            [.mouseMoved, .leftMouseDown, .leftMouseUp],
+            "multi-click must halt after click 1 without posting clicks 2..4"
+        )
+
+        // 2. Multi-chunk key.type ("abcdefghijklmno" = 3 chunks of 5): become stale after chunk 1's keyUp.
+        let revForType = notifier.currentRevision
+        let typeLock = NSLock()
+        var typeEvents: [CGEventType] = []
+        let typeSynth = InputSynthesizer(
+            eventPoster: { ev, _ in
+                let shouldAdvance: Bool = typeLock.withLock {
+                    typeEvents.append(ev.type)
+                    return ev.type == .keyUp && typeEvents.filter { $0 == .keyUp }.count == 1
+                }
+                if shouldAdvance {
+                    notifier.notifyGeometryChanged(reason: "test.mid.type.stale")
+                }
+            },
+            sleepFn: { _ in }
+        )
+        handler.inputSynthesizer = typeSynth
+
+        let typeResp = dispatchRPC(handler, method: "input.key.type", params: [
+            "text": "abcdefghijklmno",
+            "receipt": makeReceiptDict(geometryRevision: revForType, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        ])
+        XCTAssertEqual(typeResp.error?.code, -32003, "mid-type revision change must fail closed with -32003")
+        XCTAssertEqual(
+            typeLock.withLock { typeEvents },
+            [.keyDown, .keyUp],
+            "type must halt after chunk 1's key-up without posting chunks 2..3"
+        )
+
+        // 3. Multi-repeat key.press (count=4): become stale after repeat 1's keyUp.
+        let revForPress = notifier.currentRevision
+        let pressLock = NSLock()
+        var pressEvents: [CGEventType] = []
+        let pressSynth = InputSynthesizer(
+            eventPoster: { ev, _ in
+                let shouldAdvance: Bool = pressLock.withLock {
+                    pressEvents.append(ev.type)
+                    return ev.type == .keyUp && pressEvents.filter { $0 == .keyUp }.count == 1
+                }
+                if shouldAdvance {
+                    notifier.notifyGeometryChanged(reason: "test.mid.press.stale")
+                }
+            },
+            sleepFn: { _ in }
+        )
+        handler.inputSynthesizer = pressSynth
+
+        let pressResp = dispatchRPC(handler, method: "input.key.press", params: [
+            "key": "a",
+            "count": 4,
+            "receipt": makeReceiptDict(geometryRevision: revForPress, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        ])
+        XCTAssertEqual(pressResp.error?.code, -32003, "mid-press revision change must fail closed with -32003")
+        XCTAssertEqual(
+            pressLock.withLock { pressEvents },
+            [.keyDown, .keyUp],
+            "press must halt after repeat 1's key-up without posting repeats 2..4"
+        )
     }
 }

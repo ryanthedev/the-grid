@@ -48,7 +48,7 @@ extension MessageHandler {
                 return
             }
 
-            self.synthesize(request, completion, receipt: receipt, receiptTarget: .point(point)) { synth, _ in
+            self.synthesize(request, completion, receipt: receipt, receiptTarget: .point(point)) { synth, _, _ in
                 try synth.move(to: point)
                 return ["x": point.x, "y": point.y]
             }
@@ -94,9 +94,9 @@ extension MessageHandler {
                 reaching: { pinnedPoint ?? synth.position() },
                 receipt: receipt,
                 receiptTarget: receiptTarget
-            ) { synth, _ in
+            ) { synth, _, freshnessCheck in
                 let flags = try parseModifierFlags(modifiers)
-                let at = try synth.click(at: pinnedPoint, button: button, count: count, flags: flags)
+                let at = try synth.click(at: pinnedPoint, button: button, count: count, flags: flags, freshnessCheck: freshnessCheck)
                 return ["x": at.x, "y": at.y, "button": button.rawValue, "count": count]
             }
         }
@@ -150,9 +150,9 @@ extension MessageHandler {
                 reaching: { from },
                 receipt: receipt,
                 receiptTarget: .segment(from: from, to: to)
-            ) { synth, _ in
+            ) { synth, _, freshnessCheck in
                 let flags = try parseModifierFlags(modifiers)
-                try synth.drag(from: from, to: to, button: button, steps: steps, flags: flags)
+                try synth.drag(from: from, to: to, button: button, steps: steps, flags: flags, freshnessCheck: freshnessCheck)
                 return ["from": ["x": from.x, "y": from.y], "to": ["x": to.x, "y": to.y]]
             }
         }
@@ -195,9 +195,9 @@ extension MessageHandler {
                 reaching: { pinnedPoint ?? synth.position() },
                 receipt: receipt,
                 receiptTarget: receiptTarget
-            ) { synth, _ in
+            ) { synth, _, freshnessCheck in
                 let flags = try parseModifierFlags(modifiers)
-                let at = try synth.scroll(at: pinnedPoint, dx: dx, dy: dy, flags: flags)
+                let at = try synth.scroll(at: pinnedPoint, dx: dx, dy: dy, flags: flags, freshnessCheck: freshnessCheck)
                 return ["x": at.x, "y": at.y, "dx": dx, "dy": dy]
             }
         }
@@ -226,12 +226,12 @@ extension MessageHandler {
                 focusing: Self.windowID(request.params),
                 receipt: receipt,
                 receiptTarget: .none
-            ) { synth, guarded in
+            ) { synth, guarded, freshnessCheck in
                 // A guarded call knows its target app, so it can see where the caret is.
                 if let guarded, !allowSecure, UIAutomation.focusIsSecureField(pid: guarded.pid) {
                     throw UIError.secureField
                 }
-                try synth.type(text, stillFocused: guarded?.stillFocused, pid: guarded?.pid)
+                try synth.type(text, stillFocused: guarded?.stillFocused, pid: guarded?.pid, freshnessCheck: freshnessCheck)
                 return ["typed": text.count]
             }
         }
@@ -260,9 +260,9 @@ extension MessageHandler {
                 focusing: Self.windowID(request.params),
                 receipt: receipt,
                 receiptTarget: .none
-            ) { synth, guarded in
+            ) { synth, guarded, freshnessCheck in
                 let combo = try parseKeyCombo(spec)
-                try synth.press(combo, count: count, stillFocused: guarded?.stillFocused, pid: guarded?.pid)
+                try synth.press(combo, count: count, stillFocused: guarded?.stillFocused, pid: guarded?.pid, freshnessCheck: freshnessCheck)
                 return ["key": spec, "count": count]
             }
         }
@@ -293,7 +293,7 @@ extension MessageHandler {
                             reaching point: (() -> CGPoint)? = nil,
                             receipt: ObserveReceipt? = nil,
                             receiptTarget: ObserveReceiptTarget = .none,
-                            _ work: @escaping (_ synthesizer: any InputSynthesizing, _ guarded: KeyGuard?) throws -> [String: Any]) {
+                            _ work: @escaping (_ synthesizer: any InputSynthesizing, _ guarded: KeyGuard?, _ freshnessCheck: (() -> Bool)?) throws -> [String: Any]) {
         let stateProvider = self.inputStateProvider
         let synthesizer = self.inputSynthesizer
 
@@ -320,12 +320,30 @@ extension MessageHandler {
                             "ERR_STALE_RECEIPT: geometry revision changed during state read (\(revBefore) -> \(revAfter))"
                         )
                     }
-                    try ObserveReceiptGuard.validate(
-                        receipt: receipt,
-                        target: receiptTarget,
-                        currentGeometryRevision: revAfter,
-                        state: currentState
-                    )
+                    if let freshnessProvider = stateProvider as? ObserveFreshnessProviding,
+                       let notifier = self.geometryNotifier {
+                        let (coherentRev, preSnapshot) = notifier.withCurrentRevision { currentRev in
+                            (currentRev, freshnessProvider.currentFreshnessSnapshot())
+                        }
+                        guard coherentRev == revAfter else {
+                            throw ObserveReceiptError.staleReceipt(
+                                "ERR_STALE_RECEIPT: geometry revision changed during freshness read (\(revAfter) -> \(coherentRev))"
+                            )
+                        }
+                        try ObserveReceiptGuard.validateFreshness(
+                            receipt: receipt,
+                            currentGeometryRevision: coherentRev,
+                            snapshot: preSnapshot
+                        )
+                        try ObserveReceiptGuard.validateTargets(receipt: receipt, target: receiptTarget)
+                    } else {
+                        try ObserveReceiptGuard.validate(
+                            receipt: receipt,
+                            target: receiptTarget,
+                            currentGeometryRevision: revAfter,
+                            state: currentState
+                        )
+                    }
                 } catch let err as ObserveReceiptError {
                     JSONLogger.shared.log("input.receipt.reject", msg: err.description, data: [
                         "method": request.method,
@@ -371,11 +389,28 @@ extension MessageHandler {
                             "ERR_STALE_RECEIPT: geometry revision changed during post-focus state read (\(postFocusRevBefore) -> \(postFocusRevAfter))"
                         )
                     }
-                    try ObserveReceiptGuard.validateFreshness(
-                        receipt: receipt,
-                        currentGeometryRevision: postFocusRevAfter,
-                        state: state
-                    )
+                    if let freshnessProvider = stateProvider as? ObserveFreshnessProviding,
+                       let notifier = self.geometryNotifier {
+                        let (coherentRev, postSnapshot) = notifier.withCurrentRevision { currentRev in
+                            (currentRev, freshnessProvider.currentFreshnessSnapshot())
+                        }
+                        guard coherentRev == postFocusRevAfter else {
+                            throw ObserveReceiptError.staleReceipt(
+                                "ERR_STALE_RECEIPT: geometry revision changed during post-focus freshness read (\(postFocusRevAfter) -> \(coherentRev))"
+                            )
+                        }
+                        try ObserveReceiptGuard.validateFreshness(
+                            receipt: receipt,
+                            currentGeometryRevision: coherentRev,
+                            snapshot: postSnapshot
+                        )
+                    } else {
+                        try ObserveReceiptGuard.validateFreshness(
+                            receipt: receipt,
+                            currentGeometryRevision: postFocusRevAfter,
+                            state: state
+                        )
+                    }
                 } catch let err as ObserveReceiptError {
                     JSONLogger.shared.log("input.receipt.reject", msg: err.description, data: [
                         "method": request.method,
@@ -410,35 +445,37 @@ extension MessageHandler {
                     return
                 }
                 // Revalidate receipt freshness synchronously at the execution boundary
-                // on the synthesis serial queue right before calling `work(synthesizer, guarded)`.
+                // on the synthesis serial queue right before calling `work(synthesizer, guarded, freshnessCheck)`,
+                // and pass the same synchronous revalidation closure into multi-event synthesis
+                // (click/drag/scroll/type/press) so stale geometry/space changes halt execution mid-operation.
                 // Captures (geometryRevision, ObserveFreshnessSnapshot) coherently under
                 // `liveGeometryNotifier`'s revision lock for `ObserveFreshnessProviding`
                 // (or uses a seqlock check `revBefore -> provider() -> revAfter` for custom
                 // injected providers) so the synthesis queue never deadlocks and can never
                 // observe a post-update display/space snapshot paired with an old revision.
                 var activeDisplayFrames = frames
-                if let receipt {
-                    let revBefore: Int?
-                    let liveSnapshot: ObserveFreshnessSnapshot?
-                    let revAfter: Int?
-                    if let customProvider = liveFreshnessProvider {
-                        revBefore = liveGeometryNotifier?.currentRevision
-                        liveSnapshot = customProvider()
-                        revAfter = liveGeometryNotifier?.currentRevision
-                    } else if let provider = stateProvider as? ObserveFreshnessProviding,
-                              let notifier = liveGeometryNotifier {
-                        let coherent = notifier.withCurrentRevision { currentRev in
-                            (currentRev, provider.currentFreshnessSnapshot())
+                let checkExecutionFreshness: (() throws -> ObserveFreshnessSnapshot)? = receipt.map { receipt in
+                    {
+                        let revBefore: Int?
+                        let liveSnapshot: ObserveFreshnessSnapshot?
+                        let revAfter: Int?
+                        if let customProvider = liveFreshnessProvider {
+                            revBefore = liveGeometryNotifier?.currentRevision
+                            liveSnapshot = customProvider()
+                            revAfter = liveGeometryNotifier?.currentRevision
+                        } else if let provider = stateProvider as? ObserveFreshnessProviding,
+                                  let notifier = liveGeometryNotifier {
+                            let coherent = notifier.withCurrentRevision { currentRev in
+                                (currentRev, provider.currentFreshnessSnapshot())
+                            }
+                            revBefore = coherent.0
+                            liveSnapshot = coherent.1
+                            revAfter = coherent.0
+                        } else {
+                            revBefore = liveGeometryNotifier?.currentRevision
+                            liveSnapshot = (stateProvider as? ObserveFreshnessProviding)?.currentFreshnessSnapshot()
+                            revAfter = liveGeometryNotifier?.currentRevision
                         }
-                        revBefore = coherent.0
-                        liveSnapshot = coherent.1
-                        revAfter = coherent.0
-                    } else {
-                        revBefore = liveGeometryNotifier?.currentRevision
-                        liveSnapshot = (stateProvider as? ObserveFreshnessProviding)?.currentFreshnessSnapshot()
-                        revAfter = liveGeometryNotifier?.currentRevision
-                    }
-                    do {
                         guard let revBefore, let revAfter else {
                             throw ObserveReceiptError.staleReceipt(
                                 "ERR_STALE_RECEIPT: current geometry revision is unavailable"
@@ -459,6 +496,12 @@ extension MessageHandler {
                             currentGeometryRevision: revAfter,
                             snapshot: liveSnapshot
                         )
+                        return liveSnapshot
+                    }
+                }
+                if let checkExecutionFreshness {
+                    do {
+                        let liveSnapshot = try checkExecutionFreshness()
                         activeDisplayFrames = liveSnapshot.displayFrames
                     } catch let err as ObserveReceiptError {
                         JSONLogger.shared.log("input.receipt.reject", msg: err.description, data: [
@@ -474,11 +517,35 @@ extension MessageHandler {
                         return
                     }
                 }
+                let midOpFreshnessCheck: (() -> Bool)? = checkExecutionFreshness.map { check in
+                    { (try? check()) != nil }
+                }
                 synthesizer.displayFrames = activeDisplayFrames
                 do {
-                    let result = try work(synthesizer, guarded)
+                    let result = try work(synthesizer, guarded, midOpFreshnessCheck)
                     JSONLogger.shared.log("input.ok", data: ["method": request.method, "id": request.id])
                     completion(Response(id: request.id, result: AnyCodable(result)))
+                } catch let err as ObserveReceiptError {
+                    JSONLogger.shared.log("input.receipt.reject", msg: err.description, data: [
+                        "method": request.method,
+                        "id": request.id,
+                        "code": err.rpcCode,
+                        "phase": "mid_synthesis"
+                    ])
+                    completion(Response(id: request.id, error: ErrorInfo(code: err.rpcCode, message: err.description)))
+                } catch let err as InputError {
+                    if case .receiptStale = err {
+                        JSONLogger.shared.log("input.receipt.reject", msg: err.description, data: [
+                            "method": request.method,
+                            "id": request.id,
+                            "code": ObserveReceiptErrorCode.staleReceipt,
+                            "phase": "mid_synthesis"
+                        ])
+                        completion(Response(id: request.id, error: ErrorInfo(code: ObserveReceiptErrorCode.staleReceipt, message: err.description)))
+                    } else {
+                        JSONLogger.shared.log("input.err", msg: "\(err)", data: ["method": request.method, "id": request.id])
+                        completion(Response(id: request.id, error: ErrorInfo(code: -32000, message: "\(err)")))
+                    }
                 } catch {
                     JSONLogger.shared.log("input.err", msg: "\(error)", data: ["method": request.method, "id": request.id])
                     completion(Response(id: request.id, error: ErrorInfo(code: -32000, message: "\(error)")))
