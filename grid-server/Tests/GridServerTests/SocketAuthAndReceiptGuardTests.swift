@@ -1529,4 +1529,259 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
         XCTAssertEqual(guardedScrollXOnly.error?.code, -32602, "receipt-bearing scroll with partial coordinates must still fail closed")
         XCTAssertEqual(synth.actions.count, 3, "rejected receipt-bearing partial coordinate calls must synthesize ZERO input")
     }
+
+    func testReceiptBackedTargetsOutsideSourceRectPtAreRejectedAcrossDisplays() {
+        let displayA = makePrimaryDisplay(uuid: "DISP-A", spaceID: 42)
+        let displayB = DisplayState(
+            uuid: "DISP-B",
+            currentSpaceID: 99,
+            spaces: [99],
+            displayID: 3,
+            name: "External Right",
+            frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 1440, y: 0, width: 1920, height: 1080),
+            backingScaleFactor: 2.0,
+            isMain: false
+        )
+        let displayLeft = makeNegativeSecondaryDisplay(uuid: "DISP-LEFT", spaceID: 77)
+
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [displayA, displayB, displayLeft],
+            revision: 5
+        )
+
+        // Fresh, valid receipt strictly covering display A: [0, 1440) x [0, 900).
+        let receiptA = makeReceiptDict(
+            geometryRevision: 5,
+            displayUuid: "DISP-A",
+            spaceId: 42,
+            sourceRectPt: ["x": 0.0, "y": 0.0, "width": 1440.0, "height": 900.0],
+            imagePx: ["width": 2880.0, "height": 1800.0],
+            scale: 2.0
+        )
+
+        // 1. Explicit global click onto display B must fail closed.
+        let clickOnB = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 1600,
+            "y": 300,
+            "receipt": receiptA
+        ])
+        XCTAssertEqual(clickOnB.error?.code, -32602, "click on display B with display A receipt must fail closed")
+
+        // 2. Click on the exact shared border x == 1440 (first pixel of display B) must fail closed.
+        let clickOnBorder = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 1440,
+            "y": 300,
+            "receipt": receiptA
+        ])
+        XCTAssertEqual(clickOnBorder.error?.code, -32602, "click on right boundary x==maxX belonging to display B must fail closed")
+
+        // 3. Explicit move onto negative-origin left display must fail closed.
+        let moveOnLeft = dispatchRPC(handler, method: "input.mouse.move", params: [
+            "x": -500,
+            "y": 100,
+            "receipt": receiptA
+        ])
+        XCTAssertEqual(moveOnLeft.error?.code, -32602, "move on left display with display A receipt must fail closed")
+
+        // 4. Omitted x/y click & scroll while current cursor sits on display B must fail closed.
+        synth.currentPosition = CGPoint(x: 1600, y: 300)
+        let cursorClickOnB = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "receipt": receiptA
+        ])
+        XCTAssertEqual(cursorClickOnB.error?.code, -32602, "pinned cursor click on display B must fail closed")
+
+        let cursorScrollOnB = dispatchRPC(handler, method: "input.mouse.scroll", params: [
+            "dy": -10,
+            "receipt": receiptA
+        ])
+        XCTAssertEqual(cursorScrollOnB.error?.code, -32602, "pinned cursor scroll on display B must fail closed")
+
+        let explicitScrollOnB = dispatchRPC(handler, method: "input.mouse.scroll", params: [
+            "x": 1600,
+            "y": 300,
+            "dy": -10,
+            "receipt": receiptA
+        ])
+        XCTAssertEqual(explicitScrollOnB.error?.code, -32602, "explicit scroll on display B must fail closed")
+
+        // 5. Drag from display A onto display B, from display B onto display A, or wholly on B must fail closed.
+        let dragAToB = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromX": 200,
+            "fromY": 200,
+            "toX": 1600,
+            "toY": 300,
+            "receipt": receiptA
+        ])
+        XCTAssertEqual(dragAToB.error?.code, -32602, "drag from display A onto display B must fail closed")
+
+        let dragBToA = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromX": 1600,
+            "fromY": 300,
+            "toX": 200,
+            "toY": 200,
+            "receipt": receiptA
+        ])
+        XCTAssertEqual(dragBToA.error?.code, -32602, "drag from display B onto display A must fail closed")
+
+        let dragOnlyB = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromX": 1500,
+            "fromY": 100,
+            "toX": 1800,
+            "toY": 400,
+            "receipt": receiptA
+        ])
+        XCTAssertEqual(dragOnlyB.error?.code, -32602, "drag wholly on display B with display A receipt must fail closed")
+
+        // 6. Cropped receipt sourceRectPt on display A rejects clicks outside sourceRectPt even on display A.
+        let croppedReceiptA = makeReceiptDict(
+            geometryRevision: 5,
+            displayUuid: "DISP-A",
+            spaceId: 42,
+            sourceRectPt: ["x": 100.0, "y": 100.0, "width": 400.0, "height": 300.0],
+            imagePx: ["width": 800.0, "height": 600.0],
+            scale: 2.0
+        )
+        let outsideCropped = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 50,
+            "y": 50,
+            "receipt": croppedReceiptA
+        ])
+        XCTAssertEqual(outsideCropped.error?.code, -32602, "target outside cropped sourceRectPt must fail closed")
+
+        XCTAssertTrue(synth.actions.isEmpty, "all out-of-sourceRectPt targets must synthesize ZERO input")
+
+        // 7. Control: target strictly inside display A's sourceRectPt succeeds.
+        let validClickOnA = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 200,
+            "y": 200,
+            "receipt": receiptA
+        ])
+        XCTAssertNil(validClickOnA.error, "valid click inside display A sourceRectPt must succeed")
+        XCTAssertEqual(synth.actions, [.click(CGPoint(x: 200, y: 200), .left, 1)])
+    }
+
+    func testReceiptFreeClickAndScrollRejectNonFiniteCoordinatesInsteadOfCursorFallback() throws {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        synth.currentPosition = CGPoint(x: 400, y: 400)
+
+        let nonFiniteCases: [(String, String, [String: Any])] = [
+            ("click x='NaN' y=100", "input.mouse.click", ["x": "NaN", "y": 100]),
+            ("scroll x='NaN' y=100", "input.mouse.scroll", ["x": "NaN", "y": 100, "dy": -5]),
+            ("click x=Double.nan y=100", "input.mouse.click", ["x": Double.nan, "y": 100]),
+            ("click x=100 y=Double.infinity", "input.mouse.click", ["x": 100, "y": Double.infinity]),
+            ("scroll x='Infinity' y=100", "input.mouse.scroll", ["x": "Infinity", "y": 100, "dy": -5]),
+            ("click x=100 y='-inf'", "input.mouse.click", ["x": 100, "y": "-inf"]),
+            ("click partial x='NaN'", "input.mouse.click", ["x": "NaN"]),
+            ("scroll partial y='Infinity'", "input.mouse.scroll", ["y": "Infinity", "dy": 2])
+        ]
+
+        for (label, method, params) in nonFiniteCases {
+            let resp = dispatchRPC(handler, method: method, params: params)
+            XCTAssertEqual(resp.error?.code, -32602, "case '\(label)' must reject with -32602 instead of cursor fallback")
+        }
+
+        // Also test JSON wire payload with `"x": "NaN", "y": 100` without receipt.
+        let wireJSON = """
+        {
+          "type": "request",
+          "request": {
+            "id": "nan-wire-click",
+            "method": "input.mouse.click",
+            "params": {
+              "x": "NaN",
+              "y": 100
+            }
+          }
+        }
+        """
+        let decoded = try decodeMessage(Data(wireJSON.utf8))
+        guard let wireRequest = decoded.request else {
+            XCTFail("expected decoded request")
+            return
+        }
+        let exp = expectation(description: "wire NaN click")
+        var wireResponse: Response?
+        handler.handle(request: wireRequest) { resp in
+            wireResponse = resp
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertEqual(wireResponse?.error?.code, -32602, "wire x='NaN', y=100 without receipt must fail with -32602")
+        XCTAssertTrue(synth.actions.isEmpty, "non-finite receipt-free coordinates must synthesize ZERO input")
+
+        // Absent x/y keys still preserve legacy cursor fallback.
+        let absentXY = dispatchRPC(handler, method: "input.mouse.click", params: [:])
+        XCTAssertNil(absentXY.error, "absent x/y without receipt must preserve cursor fallback")
+        XCTAssertEqual(synth.actions, [.click(nil, .left, 1)])
+    }
+
+    func testExecutionBoundarySeqlockDetectsGeometryRevisionAdvanceDuringFreshnessRead() {
+        final class SeqlockProbe: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _calls = 0
+            private var _shouldAdvanceMidRead = true
+
+            var calls: Int {
+                lock.withLock { _calls }
+            }
+
+            var shouldAdvanceMidRead: Bool {
+                get { lock.withLock { _shouldAdvanceMidRead } }
+                set { lock.withLock { _shouldAdvanceMidRead = newValue } }
+            }
+
+            func recordCallAndShouldAdvance() -> Bool {
+                lock.withLock {
+                    _calls += 1
+                    return _shouldAdvanceMidRead
+                }
+            }
+        }
+
+        let primary = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        let (handler, synth, stateProvider, notifier) = makeConfiguredHandler(
+            displays: [primary],
+            revision: 5
+        )
+        let probe = SeqlockProbe()
+
+        // Inject a synchronous freshness provider that advances `notifier` DURING the read
+        // while returning an otherwise matching snapshot. Only a seqlock check reading
+        // `revBefore` and `revAfter` around the snapshot read catches this inconsistent read.
+        handler.inputFreshnessProvider = {
+            if probe.recordCallAndShouldAdvance() {
+                notifier.notifyGeometryChanged(reason: "test.mid.freshness.read")
+            }
+            return stateProvider.currentFreshnessSnapshot()
+        }
+
+        let receiptRev5 = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        let racedResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 200,
+            "y": 200,
+            "receipt": receiptRev5
+        ])
+        XCTAssertEqual(
+            racedResp.error?.code,
+            -32003,
+            "revision advance during inputFreshnessProvider() read MUST fail closed with ERR_STALE_RECEIPT (-32003)"
+        )
+        XCTAssertEqual(probe.calls, 1, "execution boundary must invoke inputFreshnessProvider")
+        XCTAssertTrue(synth.actions.isEmpty, "seqlock mismatch must synthesize ZERO input")
+
+        // Control: once revision is stable at 6 and provider does not mutate mid-read, receipt(6) succeeds.
+        probe.shouldAdvanceMidRead = false
+        let receiptRev6 = makeReceiptDict(geometryRevision: 6, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        let stableResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 200,
+            "y": 200,
+            "receipt": receiptRev6
+        ])
+        XCTAssertNil(stableResp.error, "stable seqlock read with matching revision must succeed")
+        XCTAssertEqual(synth.actions, [.click(CGPoint(x: 200, y: 200), .left, 1)])
+    }
 }

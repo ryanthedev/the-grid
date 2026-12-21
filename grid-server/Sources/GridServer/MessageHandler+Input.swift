@@ -306,13 +306,24 @@ extension MessageHandler {
             // Fail closed on receipt staleness and redactions BEFORE focusing any window
             // or posting any synthesized input.
             if let receipt {
+                let revBefore = self.geometryNotifier?.currentRevision
                 let currentState = await stateProvider.getState()
-                let currentRevision = self.geometryNotifier?.currentRevision
+                let revAfter = self.geometryNotifier?.currentRevision
                 do {
+                    guard let revBefore, let revAfter else {
+                        throw ObserveReceiptError.staleReceipt(
+                            "ERR_STALE_RECEIPT: current geometry revision is unavailable"
+                        )
+                    }
+                    guard revBefore == revAfter else {
+                        throw ObserveReceiptError.staleReceipt(
+                            "ERR_STALE_RECEIPT: geometry revision changed during state read (\(revBefore) -> \(revAfter))"
+                        )
+                    }
                     try ObserveReceiptGuard.validate(
                         receipt: receipt,
                         target: receiptTarget,
-                        currentGeometryRevision: currentRevision,
+                        currentGeometryRevision: revAfter,
                         state: currentState
                     )
                 } catch let err as ObserveReceiptError {
@@ -343,15 +354,26 @@ extension MessageHandler {
                 }
             }
 
+            let postFocusRevBefore = (receipt != nil && windowID != nil) ? self.geometryNotifier?.currentRevision : nil
             let state = await stateProvider.getState()
 
             // Re-verify receipt freshness after focus acquisition to prevent TOCTOU drift.
             if let receipt, windowID != nil {
-                let currentRevision = self.geometryNotifier?.currentRevision
+                let postFocusRevAfter = self.geometryNotifier?.currentRevision
                 do {
+                    guard let postFocusRevBefore, let postFocusRevAfter else {
+                        throw ObserveReceiptError.staleReceipt(
+                            "ERR_STALE_RECEIPT: current geometry revision is unavailable"
+                        )
+                    }
+                    guard postFocusRevBefore == postFocusRevAfter else {
+                        throw ObserveReceiptError.staleReceipt(
+                            "ERR_STALE_RECEIPT: geometry revision changed during post-focus state read (\(postFocusRevBefore) -> \(postFocusRevAfter))"
+                        )
+                    }
                     try ObserveReceiptGuard.validateFreshness(
                         receipt: receipt,
-                        currentGeometryRevision: currentRevision,
+                        currentGeometryRevision: postFocusRevAfter,
                         state: state
                     )
                 } catch let err as ObserveReceiptError {
@@ -389,12 +411,12 @@ extension MessageHandler {
                 }
                 // Revalidate receipt freshness synchronously at the execution boundary
                 // on the synthesis serial queue right before calling `work(synthesizer, guarded)`.
-                // Uses a synchronous thread-safe freshness snapshot/provider so the synthesis
-                // queue never deadlocks and catches any geometry revision or activeSpaceID
-                // change that occurred while queued behind an earlier input op.
+                // Uses a seqlock check (revBefore -> snapshot -> revAfter) with a synchronous
+                // thread-safe freshness snapshot/provider so the synthesis queue never deadlocks
+                // and catches any geometry revision or display state change before or during the read.
                 var activeDisplayFrames = frames
                 if let receipt {
-                    let liveRevision = liveGeometryNotifier?.currentRevision
+                    let revBefore = liveGeometryNotifier?.currentRevision
                     let liveSnapshot: ObserveFreshnessSnapshot?
                     if let customProvider = liveFreshnessProvider {
                         liveSnapshot = customProvider()
@@ -403,7 +425,18 @@ extension MessageHandler {
                     } else {
                         liveSnapshot = nil
                     }
+                    let revAfter = liveGeometryNotifier?.currentRevision
                     do {
+                        guard let revBefore, let revAfter else {
+                            throw ObserveReceiptError.staleReceipt(
+                                "ERR_STALE_RECEIPT: current geometry revision is unavailable"
+                            )
+                        }
+                        guard revBefore == revAfter else {
+                            throw ObserveReceiptError.staleReceipt(
+                                "ERR_STALE_RECEIPT: geometry revision changed during freshness snapshot read (\(revBefore) -> \(revAfter))"
+                            )
+                        }
                         guard let liveSnapshot else {
                             throw ObserveReceiptError.staleReceipt(
                                 "ERR_STALE_RECEIPT: synchronous freshness snapshot is unavailable"
@@ -411,7 +444,7 @@ extension MessageHandler {
                         }
                         try ObserveReceiptGuard.validateFreshness(
                             receipt: receipt,
-                            currentGeometryRevision: liveRevision,
+                            currentGeometryRevision: revAfter,
                             snapshot: liveSnapshot
                         )
                         activeDisplayFrames = liveSnapshot.displayFrames

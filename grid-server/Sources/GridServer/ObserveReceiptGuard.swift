@@ -325,24 +325,29 @@ enum ObserveReceiptGuard {
         }
 
         if hasAnyGlobal {
-            guard hasGlobalX && hasGlobalY else {
+            let parsedX: Double? = hasGlobalX ? extractFiniteParamDouble(params, xKey) : nil
+            let parsedY: Double? = hasGlobalY ? extractFiniteParamDouble(params, yKey) : nil
+
+            if hasGlobalX && parsedX == nil {
+                throw ObserveReceiptError.invalidCoordinates(
+                    "\(xKey) must be a finite number"
+                )
+            }
+            if hasGlobalY && parsedY == nil {
+                throw ObserveReceiptError.invalidCoordinates(
+                    "\(yKey) must be a finite number"
+                )
+            }
+
+            guard let x = parsedX, let y = parsedY else {
                 // Preserve legacy receipt-free behavior on optional-point RPCs
-                // (click/scroll): a partial (x-only or y-only) pair resolves to nil
-                // and falls back to the current cursor position.
+                // (click/scroll): a partial (x-only or y-only) pair with a valid
+                // finite value resolves to nil and falls back to the current cursor.
                 if receipt == nil && !required {
                     return nil
                 }
                 throw ObserveReceiptError.invalidCoordinates(
                     "both \(xKey) and \(yKey) must be provided together"
-                )
-            }
-            guard let x = extractFiniteParamDouble(params, xKey),
-                  let y = extractFiniteParamDouble(params, yKey) else {
-                if receipt == nil && !required {
-                    return nil
-                }
-                throw ObserveReceiptError.invalidCoordinates(
-                    "\(xKey) and \(yKey) must be finite numbers"
                 )
             }
             return CGPoint(x: x, y: y)
@@ -439,7 +444,8 @@ enum ObserveReceiptGuard {
         }
     }
 
-    /// Check whether any target global point or drag segment hits any redaction rect.
+    /// Check that all receipt-backed target points lie inside `receipt.sourceRectPt`
+    /// and that no target point or drag segment hits any redaction rect.
     static func validateTargets(
         receipt: ObserveReceipt,
         target: ObserveReceiptTarget
@@ -450,6 +456,11 @@ enum ObserveReceiptGuard {
         case .point(let p):
             guard p.x.isFinite, p.y.isFinite else {
                 throw ObserveReceiptError.invalidCoordinates("target coordinates must be finite")
+            }
+            guard halfOpenRect(receipt.sourceRectPt, contains: p) else {
+                throw ObserveReceiptError.invalidCoordinates(
+                    "target point (\(p.x), \(p.y)) is outside receipt sourceRectPt \(receipt.sourceRectPt)"
+                )
             }
             for redaction in receipt.redactions {
                 if rect(redaction.rectPt, contains: p) {
@@ -462,6 +473,16 @@ enum ObserveReceiptGuard {
         case .segment(let from, let to):
             guard from.x.isFinite, from.y.isFinite, to.x.isFinite, to.y.isFinite else {
                 throw ObserveReceiptError.invalidCoordinates("drag coordinates must be finite")
+            }
+            guard halfOpenRect(receipt.sourceRectPt, contains: from) else {
+                throw ObserveReceiptError.invalidCoordinates(
+                    "drag start point (\(from.x), \(from.y)) is outside receipt sourceRectPt \(receipt.sourceRectPt)"
+                )
+            }
+            guard halfOpenRect(receipt.sourceRectPt, contains: to) else {
+                throw ObserveReceiptError.invalidCoordinates(
+                    "drag end point (\(to.x), \(to.y)) is outside receipt sourceRectPt \(receipt.sourceRectPt)"
+                )
             }
             for redaction in receipt.redactions {
                 if rect(redaction.rectPt, contains: from)
@@ -477,6 +498,27 @@ enum ObserveReceiptGuard {
     }
 
     // MARK: - Geometry Math (Exact Conservative Closed-AABB vs Segment Intersection)
+
+    /// Half-open containment check `[minX, maxX) x [minY, maxY)` matching Quartz
+    /// display bounds and `[0, imagePx.width) x [0, imagePx.height)` semantics.
+    /// Used for `receipt.sourceRectPt` so targets on an adjacent display's shared
+    /// border (`x == maxX` or `y == maxY`) fail closed.
+    static func halfOpenRect(_ rect: CGRect, contains point: CGPoint) -> Bool {
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite,
+              rect.size.width > 0, rect.size.height > 0,
+              point.x.isFinite, point.y.isFinite else {
+            return false
+        }
+        let minX = Double(rect.origin.x)
+        let maxX = Double(rect.origin.x + rect.size.width)
+        let minY = Double(rect.origin.y)
+        let maxY = Double(rect.origin.y + rect.size.height)
+        guard maxX.isFinite, maxY.isFinite else { return false }
+        let px = Double(point.x)
+        let py = Double(point.y)
+        return px >= minX && px < maxX && py >= minY && py < maxY
+    }
 
     /// Fail-closed closed-interval containment check `[minX, maxX] x [minY, maxY]`.
     static func rect(_ rect: CGRect, contains point: CGPoint) -> Bool {
