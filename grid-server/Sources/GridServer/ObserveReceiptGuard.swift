@@ -99,6 +99,56 @@ enum ObserveReceiptTarget: Equatable, Sendable {
     case segment(from: CGPoint, to: CGPoint)
 }
 
+/// Synchronous, thread-safe snapshot of live display -> activeSpaceID state
+/// used to revalidate ObserveReceipt freshness at the execution boundary on
+/// `InputSynthesizer`'s serial queue without hopping onto an actor.
+struct ObserveFreshnessSnapshot: Equatable, Sendable {
+    /// Map of display UUID -> active space ID (`nil` when the display exists
+    /// but has no known active space ID). Absence of a UUID means the display
+    /// is not currently present.
+    let activeSpaceByDisplay: [String: UInt64?]
+
+    init(activeSpaceByDisplay: [String: UInt64?]) {
+        self.activeSpaceByDisplay = activeSpaceByDisplay
+    }
+
+    init(state: WindowManagerState) {
+        var map: [String: UInt64?] = [:]
+        map.reserveCapacity(state.displays.count)
+        for display in state.displays {
+            map[display.uuid] = ObserveReceiptGuard.resolveActiveSpaceID(for: display, in: state)
+        }
+        self.activeSpaceByDisplay = map
+    }
+}
+
+/// Synchronous freshness snapshot provider safe to call from `InputSynthesizer.queue`.
+protocol ObserveFreshnessProviding: AnyObject, Sendable {
+    func currentFreshnessSnapshot() -> ObserveFreshnessSnapshot
+}
+
+/// Lock-protected store holding the latest `ObserveFreshnessSnapshot` for non-blocking
+/// synchronous reads from the input synthesis queue.
+final class ObserveFreshnessStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latest: ObserveFreshnessSnapshot
+
+    init(initial: ObserveFreshnessSnapshot = ObserveFreshnessSnapshot(activeSpaceByDisplay: [:])) {
+        self.latest = initial
+    }
+
+    func update(from state: WindowManagerState) {
+        let next = ObserveFreshnessSnapshot(state: state)
+        lock.withLock {
+            latest = next
+        }
+    }
+
+    func snapshot() -> ObserveFreshnessSnapshot {
+        lock.withLock { latest }
+    }
+}
+
 // MARK: - Guard Implementation
 
 enum ObserveReceiptGuard {
@@ -106,15 +156,17 @@ enum ObserveReceiptGuard {
     // MARK: - Parsing
 
     /// Parse optional `receipt` from RPC params.
-    /// Returns `nil` when no `receipt` key is supplied (backwards-compatible human/CLI callers).
-    /// Throws `.invalidReceipt` (-32602) when `receipt` is present but malformed.
+    /// Returns `nil` ONLY when `params` does NOT contain the `receipt` key
+    /// (backwards-compatible human/CLI callers).
+    /// Throws `.invalidReceipt` (-32602) when `receipt` is present with JSON `null`
+    /// or any malformed value.
     static func parseOptionalReceipt(from params: [String: AnyCodable]?) throws -> ObserveReceipt? {
         guard let rawWrapped = params?["receipt"] else {
             return nil
         }
         let raw = unwrap(rawWrapped)
         if isNullValue(raw) {
-            return nil
+            throw ObserveReceiptError.invalidReceipt("invalid receipt: receipt must not be null")
         }
         guard let dict = asDictionary(raw) else {
             throw ObserveReceiptError.invalidReceipt("invalid receipt: expected object")
@@ -298,6 +350,19 @@ enum ObserveReceiptGuard {
         currentGeometryRevision: Int?,
         state: WindowManagerState
     ) throws {
+        try validateFreshness(
+            receipt: receipt,
+            currentGeometryRevision: currentGeometryRevision,
+            snapshot: ObserveFreshnessSnapshot(state: state)
+        )
+    }
+
+    /// Synchronous freshness check against a thread-safe `ObserveFreshnessSnapshot`.
+    static func validateFreshness(
+        receipt: ObserveReceipt,
+        currentGeometryRevision: Int?,
+        snapshot: ObserveFreshnessSnapshot
+    ) throws {
         guard let currentGeometryRevision, currentGeometryRevision >= 0 else {
             throw ObserveReceiptError.staleReceipt(
                 "ERR_STALE_RECEIPT: current geometry revision is unavailable"
@@ -309,16 +374,15 @@ enum ObserveReceiptGuard {
             )
         }
 
-        guard let display = state.displays.first(where: { $0.uuid == receipt.displayUuid }) else {
+        guard let activeSpaceEntry = snapshot.activeSpaceByDisplay[receipt.displayUuid] else {
             throw ObserveReceiptError.staleReceipt(
                 "ERR_STALE_RECEIPT: display \(receipt.displayUuid) not found"
             )
         }
 
-        let activeSpaceID = resolveActiveSpaceID(for: display, in: state)
-        guard let activeSpaceID, activeSpaceID == receipt.spaceId else {
+        guard let activeSpaceID = activeSpaceEntry, activeSpaceID == receipt.spaceId else {
             throw ObserveReceiptError.staleReceipt(
-                "ERR_STALE_RECEIPT: display \(receipt.displayUuid) activeSpaceID \(activeSpaceID ?? 0) != receipt spaceId \(receipt.spaceId)"
+                "ERR_STALE_RECEIPT: display \(receipt.displayUuid) activeSpaceID \(activeSpaceEntry ?? 0) != receipt spaceId \(receipt.spaceId)"
             )
         }
     }
@@ -360,7 +424,7 @@ enum ObserveReceiptGuard {
         }
     }
 
-    // MARK: - Geometry Math (Fail-Closed Closed-Interval Containment & Liang-Barsky Slab Test)
+    // MARK: - Geometry Math (Exact Conservative Closed-AABB vs Segment Intersection)
 
     /// Fail-closed closed-interval containment check `[minX, maxX] x [minY, maxY]`.
     static func rect(_ rect: CGRect, contains point: CGPoint) -> Bool {
@@ -374,59 +438,157 @@ enum ObserveReceiptGuard {
         return px >= minX && px <= maxX && py >= minY && py <= maxY
     }
 
-    /// Exact closed-rectangle vs line-segment intersection via Liang-Barsky slab clipping.
+    /// Exact conservative closed-rectangle vs closed-segment intersection without
+    /// reciprocal multiplication (`1.0 / dx`).
+    ///
+    /// By the 2D Separating Axis Theorem for a segment `AB` and a closed AABB `R`:
+    /// 1. If either endpoint is contained in `R`, they intersect.
+    /// 2. If `AABB(AB)` does not overlap `R` on X or Y (exact comparisons), they are disjoint.
+    /// 3. Otherwise `AB` intersects `R` iff the 4 corners of `R` are NOT all strictly on
+    ///    the same side of line `AB`, tested with exact error-free 2D orientation (`orientSign`).
+    ///    Any corner with `orientSign == 0` (corner-touching / collinear) or non-finite
+    ///    overflow fails closed and returns `true`.
     static func segment(from a: CGPoint, to b: CGPoint, intersects rect: CGRect) -> Bool {
         guard rect.size.width > 0, rect.size.height > 0 else { return false }
+
+        if Self.rect(rect, contains: a) || Self.rect(rect, contains: b) {
+            return true
+        }
 
         let minX = Double(rect.origin.x)
         let maxX = Double(rect.origin.x + rect.size.width)
         let minY = Double(rect.origin.y)
         let maxY = Double(rect.origin.y + rect.size.height)
 
-        let x0 = Double(a.x)
-        let y0 = Double(a.y)
-        let dx = Double(b.x) - x0
-        let dy = Double(b.y) - y0
+        let ax = Double(a.x)
+        let ay = Double(a.y)
+        let bx = Double(b.x)
+        let by = Double(b.y)
 
-        var tMin = 0.0
-        var tMax = 1.0
+        if max(ax, bx) < minX || min(ax, bx) > maxX || max(ay, by) < minY || min(ay, by) > maxY {
+            return false
+        }
 
-        if dx == 0.0 {
-            if x0 < minX || x0 > maxX {
-                return false
+        let corners: [(Double, Double)] = [
+            (minX, minY),
+            (maxX, minY),
+            (maxX, maxY),
+            (minX, maxY)
+        ]
+
+        var hasPositive = false
+        var hasNegative = false
+        for (cx, cy) in corners {
+            guard let sign = exactOrientSign(ax: ax, ay: ay, bx: bx, by: by, cx: cx, cy: cy) else {
+                // Fail closed on any non-finite overflow.
+                return true
             }
-        } else {
-            let invDx = 1.0 / dx
-            let t1 = (minX - x0) * invDx
-            let t2 = (maxX - x0) * invDx
-            tMin = max(tMin, min(t1, t2))
-            tMax = min(tMax, max(t1, t2))
-            if tMin > tMax {
-                return false
+            if sign == 0 {
+                // Line passes through a corner while AABB(AB) overlaps R -> closed intersection.
+                return true
+            } else if sign > 0 {
+                hasPositive = true
+            } else {
+                hasNegative = true
+            }
+            if hasPositive && hasNegative {
+                return true
             }
         }
 
-        if dy == 0.0 {
-            if y0 < minY || y0 > maxY {
-                return false
+        return false
+    }
+
+    // MARK: - Exact 2D Orientation (Error-Free Transformations)
+
+    /// Exact sign of `(bx - ax) * (cy - ay) - (by - ay) * (cx - ax)` using
+    /// Shewchuk error-free transformations (`twoDiff`, FMA `twoProd`, `growExpansion`).
+    /// Returns `-1`, `0`, `+1`, or `nil` if any intermediate value overflows to non-finite.
+    private static func exactOrientSign(
+        ax: Double, ay: Double,
+        bx: Double, by: Double,
+        cx: Double, cy: Double
+    ) -> Int? {
+        let (adxHi, adxLo) = twoDiff(bx, ax)
+        let (bdyHi, bdyLo) = twoDiff(cy, ay)
+        let (adyHi, adyLo) = twoDiff(by, ay)
+        let (bdxHi, bdxLo) = twoDiff(cx, ax)
+
+        let pairs: [(Double, Double)] = [
+            twoProd(adxHi, bdyHi),
+            twoProd(adxHi, bdyLo),
+            twoProd(adxLo, bdyHi),
+            twoProd(adxLo, bdyLo),
+            twoProd(-adyHi, bdxHi),
+            twoProd(-adyHi, bdxLo),
+            twoProd(-adyLo, bdxHi),
+            twoProd(-adyLo, bdxLo)
+        ]
+
+        var expansion: [Double] = []
+        expansion.reserveCapacity(16)
+        for (hi, lo) in pairs {
+            guard hi.isFinite, lo.isFinite else { return nil }
+            if lo != 0 {
+                expansion = growExpansion(expansion, adding: lo)
             }
-        } else {
-            let invDy = 1.0 / dy
-            let t1 = (minY - y0) * invDy
-            let t2 = (maxY - y0) * invDy
-            tMin = max(tMin, min(t1, t2))
-            tMax = min(tMax, max(t1, t2))
-            if tMin > tMax {
-                return false
+            if hi != 0 {
+                expansion = growExpansion(expansion, adding: hi)
             }
         }
 
-        return tMin <= tMax
+        for component in expansion.reversed() {
+            guard component.isFinite else { return nil }
+            if component > 0 { return 1 }
+            if component < 0 { return -1 }
+        }
+        return 0
+    }
+
+    private static func twoSum(_ a: Double, _ b: Double) -> (hi: Double, lo: Double) {
+        let x = a + b
+        let bVirt = x - a
+        let aVirt = x - bVirt
+        let bRoundoff = b - bVirt
+        let aRoundoff = a - aVirt
+        return (x, aRoundoff + bRoundoff)
+    }
+
+    private static func twoDiff(_ a: Double, _ b: Double) -> (hi: Double, lo: Double) {
+        let x = a - b
+        let bVirt = a - x
+        let aVirt = x + bVirt
+        let bRoundoff = bVirt - b
+        let aRoundoff = a - aVirt
+        return (x, aRoundoff + bRoundoff)
+    }
+
+    private static func twoProd(_ a: Double, _ b: Double) -> (hi: Double, lo: Double) {
+        let x = a * b
+        let y = (-x).addingProduct(a, b)
+        return (x, y)
+    }
+
+    private static func growExpansion(_ e: [Double], adding b: Double) -> [Double] {
+        var q = b
+        var out: [Double] = []
+        out.reserveCapacity(e.count + 1)
+        for component in e {
+            let (newQ, h) = twoSum(q, component)
+            q = newQ
+            if h != 0 {
+                out.append(h)
+            }
+        }
+        if q != 0 || out.isEmpty {
+            out.append(q)
+        }
+        return out
     }
 
     // MARK: - Private Helpers
 
-    private static func resolveActiveSpaceID(for display: DisplayState, in state: WindowManagerState) -> UInt64? {
+    static func resolveActiveSpaceID(for display: DisplayState, in state: WindowManagerState) -> UInt64? {
         if display.currentSpaceID != 0 {
             return display.currentSpaceID
         }

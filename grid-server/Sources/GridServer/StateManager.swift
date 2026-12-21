@@ -72,7 +72,7 @@ final class PollGate: @unchecked Sendable {
     }
 }
 
-actor StateManager: StateEventHandler, StateProvider {
+actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding {
     // MARK: - Shared Instance
     // Thread-safe lazy initialization - actor ensures all access is serialized
     private static let _shared = StateManager()
@@ -80,7 +80,13 @@ actor StateManager: StateEventHandler, StateProvider {
 
     // MARK: - Properties
 
-    private var state: WindowManagerState
+    private let freshnessStore = ObserveFreshnessStore()
+
+    private var state: WindowManagerState {
+        didSet {
+            freshnessStore.update(from: state)
+        }
+    }
     private let connectionID: Int32
 
     // AX Observers (one per application)
@@ -232,6 +238,12 @@ actor StateManager: StateEventHandler, StateProvider {
 
     func getState() -> WindowManagerState {
         return state
+    }
+
+    /// Synchronous, lock-protected snapshot of display -> activeSpaceID for
+    /// execution-boundary ObserveReceipt revalidation on `InputSynthesizer.queue`.
+    nonisolated func currentFreshnessSnapshot() -> ObserveFreshnessSnapshot {
+        freshnessStore.snapshot()
     }
 
     /// Override activeSpaceID — used after cross-display moves where the OS

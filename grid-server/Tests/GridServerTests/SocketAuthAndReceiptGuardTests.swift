@@ -5,20 +5,36 @@ import XCTest
 
 // MARK: - Test Fakes
 
-private final class FakeReceiptStateProvider: StateProvider, @unchecked Sendable {
+private final class FakeReceiptStateProvider: StateProvider, ObserveFreshnessProviding, @unchecked Sendable {
     private let lock = NSLock()
     private var _state: WindowManagerState
+    private var _getStateCalls = 0
+    private var _onGetState: ((Int) -> Void)?
 
     init(state: WindowManagerState) {
         self._state = state
+    }
+
+    var onGetState: ((Int) -> Void)? {
+        get { lock.withLock { _onGetState } }
+        set { lock.withLock { _onGetState = newValue } }
     }
 
     func setState(_ state: WindowManagerState) {
         lock.withLock { _state = state }
     }
 
+    func currentFreshnessSnapshot() -> ObserveFreshnessSnapshot {
+        ObserveFreshnessSnapshot(state: lock.withLock { _state })
+    }
+
     func getState() async -> WindowManagerState {
-        lock.withLock { _state }
+        let (state, count, hook) = lock.withLock { () -> (WindowManagerState, Int, ((Int) -> Void)?) in
+            _getStateCalls += 1
+            return (_state, _getStateCalls, _onGetState)
+        }
+        hook?(count)
+        return state
     }
 
     func refreshWindowAXProperties(_ windowID: UInt32) async -> WindowState? {
@@ -187,6 +203,50 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
             usleep(5_000)
         }
         return predicate()
+    }
+
+    /// Assert that the server closed an unauthorized peer socket immediately:
+    /// `recv()` must return 0 (EOF) or fail with ECONNRESET / EPIPE / ENOTCONN.
+    /// Explicitly fails if `recv()` times out with EAGAIN / EWOULDBLOCK or returns bytes.
+    private func assertPeerRejectedByClose(
+        _ fd: Int32,
+        timeout: TimeInterval = 1.0,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        setRecvTimeout(fd, timeout: timeout)
+        var probe: UInt8 = 0
+        while true {
+            errno = 0
+            let n = recv(fd, &probe, 1, 0)
+            if n < 0 && errno == EINTR {
+                continue
+            }
+            if n == 0 {
+                return
+            }
+            if n < 0 {
+                let err = errno
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    XCTFail(
+                        "recv() timed out with EAGAIN/EWOULDBLOCK (\(err)); server did not close unauthorized peer",
+                        file: file,
+                        line: line
+                    )
+                    return
+                }
+                let allowedCloseErrors: Set<Int32> = [ECONNRESET, EPIPE, ENOTCONN]
+                XCTAssertTrue(
+                    allowedCloseErrors.contains(err),
+                    "expected EOF or ECONNRESET/EPIPE/ENOTCONN on rejected peer, got errno \(err) (\(String(cString: strerror(err))))",
+                    file: file,
+                    line: line
+                )
+                return
+            }
+            XCTFail("expected rejected peer to receive 0 bytes, got \(n)", file: file, line: line)
+            return
+        }
     }
 
     // MARK: - Receipt / RPC Helpers
@@ -373,9 +433,7 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
 
         _ = sendAll(try encodeLine(Message(request: Request(id: "bad-uid", method: "test.ping"))), to: client)
 
-        setRecvTimeout(client, timeout: 1.0)
-        var probe: UInt8 = 0
-        XCTAssertLessThanOrEqual(recv(client, &probe, 1, 0), 0, "UID mismatch must close socket immediately")
+        assertPeerRejectedByClose(client, timeout: 1.0)
         XCTAssertTrue(waitUntil(timeout: 1.0) { stateLock.withLock { sawRejectLog } }, "must log sock.auth.reject")
         XCTAssertTrue(server.getClientSockets().isEmpty)
         XCTAssertFalse(stateLock.withLock { handlerInvoked }, "must reject before reading any bytes")
@@ -418,9 +476,7 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
 
         _ = sendAll(try encodeLine(Message(request: Request(id: "peereid-fail", method: "test.ping"))), to: client)
 
-        setRecvTimeout(client, timeout: 1.0)
-        var probe: UInt8 = 0
-        XCTAssertLessThanOrEqual(recv(client, &probe, 1, 0), 0, "getpeereid failure must close socket immediately")
+        assertPeerRejectedByClose(client, timeout: 1.0)
         XCTAssertTrue(waitUntil(timeout: 1.0) { stateLock.withLock { sawRejectLog } }, "must log sock.auth.reject")
         XCTAssertTrue(server.getClientSockets().isEmpty)
         XCTAssertFalse(stateLock.withLock { handlerInvoked })
@@ -463,9 +519,7 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
 
         _ = sendAll(try encodeLine(Message(request: Request(id: "bad-pid", method: "test.ping"))), to: client)
 
-        setRecvTimeout(client, timeout: 1.0)
-        var probe: UInt8 = 0
-        XCTAssertLessThanOrEqual(recv(client, &probe, 1, 0), 0, "peerPid <= 0 must close socket immediately")
+        assertPeerRejectedByClose(client, timeout: 1.0)
         XCTAssertTrue(waitUntil(timeout: 1.0) { stateLock.withLock { sawRejectLog } }, "must log sock.auth.reject")
         XCTAssertTrue(server.getClientSockets().isEmpty)
         XCTAssertFalse(stateLock.withLock { handlerInvoked })
@@ -613,6 +667,117 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
         XCTAssertTrue(synth.actions.isEmpty)
     }
 
+    func testQueuedReceiptFailsClosedWhenGeometryRevisionAdvancesWhileBlockedOnSynthesisQueue() {
+        let (handler, synth, stateProvider, notifier) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        let receipt = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+
+        let blockerEntered = expectation(description: "blocker running on synthesis queue")
+        let releaseBlocker = DispatchSemaphore(value: 0)
+        synth.queue.async {
+            blockerEntered.fulfill()
+            releaseBlocker.wait()
+        }
+        wait(for: [blockerEntered], timeout: 2.0)
+
+        // Call #1 to stateProvider.getState() is pre-dispatch validation; reaching Call #2 proves
+        // pre-dispatch freshness PASSED and the only remaining check is inside synth.queue.
+        let passedPreDispatch = expectation(description: "RPC passed pre-dispatch freshness check")
+        stateProvider.onGetState = { callCount in
+            if callCount == 2 {
+                passedPreDispatch.fulfill()
+            }
+        }
+
+        let rpcDone = expectation(description: "queued RPC completed")
+        var captured: Response?
+        let request = Request(
+            id: "queued-rev-stale",
+            method: "input.mouse.click",
+            params: [
+                "x": AnyCodable(100),
+                "y": AnyCodable(100),
+                "receipt": AnyCodable(receipt)
+            ]
+        )
+        handler.handle(request: request) { response in
+            captured = response
+            rpcDone.fulfill()
+        }
+
+        wait(for: [passedPreDispatch], timeout: 2.0)
+        // Advance geometryRevision while the RPC is blocked behind the earlier synthesis op.
+        notifier.notifyGeometryChanged(reason: "queued.geometry.drift")
+        releaseBlocker.signal()
+
+        wait(for: [rpcDone], timeout: 2.0)
+        XCTAssertEqual(captured?.error?.code, -32003, "queued RPC must fail closed with ERR_STALE_RECEIPT at execution boundary")
+        XCTAssertTrue(synth.actions.isEmpty, "stale queued RPC must synthesize ZERO input")
+    }
+
+    func testQueuedReceiptFailsClosedWhenActiveSpaceChangesWhileBlockedOnSynthesisQueue() {
+        let (handler, synth, stateProvider, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        let receipt = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+
+        let blockerEntered = expectation(description: "blocker running on synthesis queue")
+        let releaseBlocker = DispatchSemaphore(value: 0)
+        synth.queue.async {
+            blockerEntered.fulfill()
+            releaseBlocker.wait()
+        }
+        wait(for: [blockerEntered], timeout: 2.0)
+
+        let passedPreDispatch = expectation(description: "RPC passed pre-dispatch freshness check")
+        stateProvider.onGetState = { callCount in
+            if callCount == 2 {
+                passedPreDispatch.fulfill()
+            }
+        }
+
+        let rpcDone = expectation(description: "queued RPC completed")
+        var captured: Response?
+        let request = Request(
+            id: "queued-space-stale",
+            method: "input.mouse.move",
+            params: [
+                "x": AnyCodable(150),
+                "y": AnyCodable(200),
+                "receipt": AnyCodable(receipt)
+            ]
+        )
+        handler.handle(request: request) { response in
+            captured = response
+            rpcDone.fulfill()
+        }
+
+        wait(for: [passedPreDispatch], timeout: 2.0)
+        // Switch activeSpaceID while geometryRevision stays at 5 and synth.queue is still blocked.
+        stateProvider.setState(makeState(displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 88)]))
+        releaseBlocker.signal()
+
+        wait(for: [rpcDone], timeout: 2.0)
+        XCTAssertEqual(captured?.error?.code, -32003, "queued RPC must fail closed when activeSpaceID changes before synthesis")
+        XCTAssertTrue(synth.actions.isEmpty, "stale queued RPC must synthesize ZERO input")
+    }
+
+    func testStateManagerPublishesSynchronousFreshnessSnapshot() async {
+        let previous = await StateManager.shared.getState()
+        defer {
+            Task { await StateManager.shared._test_setState(previous) }
+        }
+        let testState = makeState(displays: [makePrimaryDisplay(uuid: "DISP-SYNC-TEST", spaceID: 555)])
+        await StateManager.shared._test_setState(testState)
+
+        // Synchronous nonisolated read safe from InputSynthesizer.queue.
+        let snapshot = StateManager.shared.currentFreshnessSnapshot()
+        XCTAssertEqual(snapshot.activeSpaceByDisplay["DISP-SYNC-TEST"], .some(555))
+    }
+
     // MARK: - 4. Malformed / Non-Finite Receipt & Out-of-Bounds Coordinates (-32602)
 
     func testMalformedAndNonFiniteReceiptsFailClosedWith32602() {
@@ -660,6 +825,64 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
             XCTAssertEqual(resp.error?.code, -32602, "case '\(label)' must fail closed with -32602")
         }
         XCTAssertTrue(synth.actions.isEmpty)
+    }
+
+    func testExplicitNullReceiptFailsClosedWith32602() throws {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+
+        // In-memory NSNull receipt must be rejected with -32602, never treated as legacy unguarded call.
+        let nsNullResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 100,
+            "y": 100,
+            "receipt": NSNull()
+        ])
+        XCTAssertEqual(nsNullResp.error?.code, -32602, "NSNull receipt must fail closed with -32602")
+
+        // Swift Optional<Any>.none wrapped in AnyCodable (what JSONDecoder produces for null).
+        let nilAnyResp = dispatchRPC(handler, method: "input.mouse.move", params: [
+            "x": 100,
+            "y": 100,
+            "receipt": Optional<Any>.none as Any
+        ])
+        XCTAssertEqual(nilAnyResp.error?.code, -32602, "Optional.none receipt must fail closed with -32602")
+
+        // Real JSON wire payload with explicit `"receipt": null`.
+        for (method, extraFields) in [
+            ("input.mouse.click", "\"x\": 100, \"y\": 100,"),
+            ("input.key.type", "\"text\": \"hello\",")
+        ] {
+            let wireJSON = """
+            {
+              "type": "request",
+              "request": {
+                "id": "null-receipt-\(method)",
+                "method": "\(method)",
+                "params": {
+                  \(extraFields)
+                  "receipt": null
+                }
+              }
+            }
+            """
+            let decoded = try decodeMessage(Data(wireJSON.utf8))
+            guard let req = decoded.request else {
+                XCTFail("expected decoded request for \(method)")
+                return
+            }
+            let exp = expectation(description: "wire null receipt \(method)")
+            var response: Response?
+            handler.handle(request: req) { resp in
+                response = resp
+                exp.fulfill()
+            }
+            wait(for: [exp], timeout: 2.0)
+            XCTAssertEqual(response?.error?.code, -32602, "JSON null receipt on \(method) must fail closed with -32602")
+        }
+
+        XCTAssertTrue(synth.actions.isEmpty, "null receipt must synthesize ZERO input")
     }
 
     func testOutOfBoundsAndNonFiniteImageCoordinatesFailClosedWith32602() {
@@ -826,6 +1049,57 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
         ])
         XCTAssertEqual(toInsideResp.error?.code, -32002)
         XCTAssertEqual(synth.actions.count, 1, "only the non-intersecting drag may have been synthesized")
+    }
+
+    func testDragTouchingRedactionCornerFailsClosedWithoutReciprocalRoundingSlip() {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        // Exact regression case where `1.0 / 98.0` reciprocal slab rounding slipped past corner (49, 150):
+        // Segment (0, 100) -> (98, 200) hits exact corner (49, 150) of rect (30, 150, width: 19, height: 10).
+        let cornerRect = CGRect(x: 30, y: 150, width: 19, height: 10)
+        let receipt = makeReceiptDict(
+            geometryRevision: 5,
+            sourceRectPt: ["x": 0.0, "y": 0.0, "width": 1440.0, "height": 900.0],
+            imagePx: ["width": 2880.0, "height": 1800.0],
+            redactions: [
+                [
+                    "rectPt": ["x": 30.0, "y": 150.0, "width": 19.0, "height": 10.0],
+                    "tier": "hard",
+                    "reason": "corner_secret"
+                ]
+            ]
+        )
+
+        let dragResp = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromX": 0,
+            "fromY": 100,
+            "toX": 98,
+            "toY": 200,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(dragResp.error?.code, -32002, "corner-touching drag MUST be rejected with ERR_REDACTED_TARGET")
+        XCTAssertTrue(synth.actions.isEmpty, "corner-touching drag must synthesize ZERO input")
+
+        // Verify reversed direction, negative-origin shifted coordinates, and sub-pixel boundaries directly.
+        XCTAssertTrue(ObserveReceiptGuard.segment(from: CGPoint(x: 0, y: 100), to: CGPoint(x: 98, y: 200), intersects: cornerRect))
+        XCTAssertTrue(ObserveReceiptGuard.segment(from: CGPoint(x: 98, y: 200), to: CGPoint(x: 0, y: 100), intersects: cornerRect))
+        XCTAssertTrue(ObserveReceiptGuard.segment(
+            from: CGPoint(x: -1920, y: -100),
+            to: CGPoint(x: -1822, y: 0),
+            intersects: CGRect(x: -1890, y: -50, width: 19, height: 10)
+        ))
+        XCTAssertTrue(ObserveReceiptGuard.segment(
+            from: CGPoint(x: 0, y: 100),
+            to: CGPoint(x: 98, y: 200),
+            intersects: CGRect(x: 30, y: 149.999999, width: 19, height: 10)
+        ))
+        XCTAssertFalse(ObserveReceiptGuard.segment(
+            from: CGPoint(x: 0, y: 100),
+            to: CGPoint(x: 98, y: 200),
+            intersects: CGRect(x: 30, y: 150.000001, width: 19, height: 10)
+        ))
     }
 
     func testValidReceiptAllowsKeyboardAndJsonWireDecodedRequests() throws {

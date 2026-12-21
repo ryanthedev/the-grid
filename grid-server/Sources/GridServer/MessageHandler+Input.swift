@@ -370,9 +370,10 @@ extension MessageHandler {
             }
 
             let frames = state.displays.compactMap { $0.frame }
+            let liveGeometryNotifier = self.geometryNotifier
+            let liveFreshnessProvider = self.inputFreshnessProvider
             // displayFrames is only ever touched on the input queue.
             synthesizer.queue.async {
-                synthesizer.displayFrames = frames
                 // Focus can move after the check above: during the queue hop, or while a
                 // long string is going out. The synthesizer asks this before every chunk.
                 let guarded: KeyGuard? = target.map { target in
@@ -386,6 +387,47 @@ extension MessageHandler {
                     refuse(covered)
                     return
                 }
+                // Revalidate receipt freshness synchronously at the execution boundary
+                // on the synthesis serial queue right before calling `work(synthesizer, guarded)`.
+                // Uses a synchronous thread-safe freshness snapshot/provider so the synthesis
+                // queue never deadlocks and catches any geometry revision or activeSpaceID
+                // change that occurred while queued behind an earlier input op.
+                if let receipt {
+                    let liveRevision = liveGeometryNotifier?.currentRevision
+                    let liveSnapshot: ObserveFreshnessSnapshot?
+                    if let customProvider = liveFreshnessProvider {
+                        liveSnapshot = customProvider()
+                    } else if let provider = stateProvider as? ObserveFreshnessProviding {
+                        liveSnapshot = provider.currentFreshnessSnapshot()
+                    } else {
+                        liveSnapshot = nil
+                    }
+                    do {
+                        guard let liveSnapshot else {
+                            throw ObserveReceiptError.staleReceipt(
+                                "ERR_STALE_RECEIPT: synchronous freshness snapshot is unavailable"
+                            )
+                        }
+                        try ObserveReceiptGuard.validateFreshness(
+                            receipt: receipt,
+                            currentGeometryRevision: liveRevision,
+                            snapshot: liveSnapshot
+                        )
+                    } catch let err as ObserveReceiptError {
+                        JSONLogger.shared.log("input.receipt.reject", msg: err.description, data: [
+                            "method": request.method,
+                            "id": request.id,
+                            "code": err.rpcCode,
+                            "phase": "execution_boundary"
+                        ])
+                        completion(Response(id: request.id, error: ErrorInfo(code: err.rpcCode, message: err.description)))
+                        return
+                    } catch {
+                        refuse("\(error)", code: ObserveReceiptErrorCode.staleReceipt)
+                        return
+                    }
+                }
+                synthesizer.displayFrames = frames
                 do {
                     let result = try work(synthesizer, guarded)
                     JSONLogger.shared.log("input.ok", data: ["method": request.method, "id": request.id])

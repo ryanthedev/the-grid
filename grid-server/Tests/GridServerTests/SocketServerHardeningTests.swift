@@ -469,8 +469,31 @@ final class SocketServerHardeningTests: XCTestCase {
 
         setRecvTimeout(client, timeout: 1.0)
         var probe: UInt8 = 0
-        let n = recv(client, &probe, 1, 0)
-        XCTAssertLessThanOrEqual(n, 0, "rejected peer must see immediate EOF/error")
+        while true {
+            errno = 0
+            let n = recv(client, &probe, 1, 0)
+            if n < 0 && errno == EINTR {
+                continue
+            }
+            if n == 0 {
+                break
+            } else if n < 0 {
+                let err = errno
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    XCTFail("recv() timed out with EAGAIN/EWOULDBLOCK (\(err)); server did not close unauthorized peer")
+                } else {
+                    let allowed: Set<Int32> = [ECONNRESET, EPIPE, ENOTCONN]
+                    XCTAssertTrue(
+                        allowed.contains(err),
+                        "expected EOF or ECONNRESET/EPIPE/ENOTCONN on rejected peer, got errno \(err) (\(String(cString: strerror(err))))"
+                    )
+                }
+                break
+            } else {
+                XCTFail("expected rejected peer to receive 0 bytes, got \(n)")
+                break
+            }
+        }
         XCTAssertTrue(server.getClientSockets().isEmpty, "rejected peer must never be registered")
         XCTAssertFalse(lock.withLock { handlerCalled }, "RPC handler must never be invoked for rejected peer")
     }

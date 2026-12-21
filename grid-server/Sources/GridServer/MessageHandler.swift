@@ -22,6 +22,7 @@ class MessageHandler {
     private var ready = false
     private var _geometryNotifier: GridGeometryNotifier?
     private var _inputStateProvider: any StateProvider = StateManager.shared
+    private var _inputFreshnessProvider: (@Sendable () -> ObserveFreshnessSnapshot)?
     private var _inputSynthesizer: any InputSynthesizing = InputSynthesizer.shared
 
     /// Simple border manager for handling simplified border system
@@ -37,6 +38,14 @@ class MessageHandler {
     var inputStateProvider: any StateProvider {
         get { handlersQueue.sync { _inputStateProvider } }
         set { handlersQueue.sync { _inputStateProvider = newValue } }
+    }
+
+    /// Optional synchronous freshness snapshot override for execution-boundary
+    /// ObserveReceipt revalidation on `inputSynthesizer.queue`. When nil,
+    /// `inputStateProvider` is queried via `ObserveFreshnessProviding`.
+    var inputFreshnessProvider: (@Sendable () -> ObserveFreshnessSnapshot)? {
+        get { handlersQueue.sync { _inputFreshnessProvider } }
+        set { handlersQueue.sync { _inputFreshnessProvider = newValue } }
     }
 
     /// Input synthesizer backend used by `input.*` RPC handlers (injectable for tests).
