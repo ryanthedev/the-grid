@@ -79,6 +79,7 @@ struct GridGeometrySnapshot: Codable, Sendable, Equatable {
 /// revision N+1 can never broadcast ahead of revision N.
 final class GridGeometryNotifier: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.thegrid.geometry.notifier")
+    private let revisionLock = NSLock()
     private var _revision: Int = 0
     private weak var eventBroadcaster: EventBroadcaster?
     private var _onEventEmitted: ((Int, String, String?) -> Void)?
@@ -100,16 +101,34 @@ final class GridGeometryNotifier: @unchecked Sendable {
     }
 
     var currentRevision: Int {
-        queue.sync { _revision }
+        revisionLock.withLock { _revision }
+    }
+
+    /// Execute `body` under the revision lock with the current revision so callers
+    /// can read or publish revision-coupled snapshots atomically with revision bumps.
+    /// `body` must be fast and must NOT call back into `GridGeometryNotifier`.
+    func withCurrentRevision<T>(_ body: (Int) -> T) -> T {
+        revisionLock.withLock { body(_revision) }
     }
 
     /// Increment the geometry revision monotonically and emit a lightweight
     /// `grid.geometry.changed` event to all subscribed clients.
+    /// When `beforeBroadcast` is supplied, it runs under the revision lock immediately
+    /// after `_revision` increments so coupled snapshots become visible atomically with
+    /// the new revision and before any broadcast fires.
     @discardableResult
-    func notifyGeometryChanged(reason: String, spaceID: String? = nil) -> Int {
+    func notifyGeometryChanged(
+        reason: String,
+        spaceID: String? = nil,
+        beforeBroadcast: ((Int) -> Void)? = nil
+    ) -> Int {
         queue.sync {
-            _revision += 1
-            let nextRevision = _revision
+            let nextRevision: Int = revisionLock.withLock {
+                _revision += 1
+                let rev = _revision
+                beforeBroadcast?(rev)
+                return rev
+            }
 
             var payload: [String: Any] = [
                 "revision": nextRevision,

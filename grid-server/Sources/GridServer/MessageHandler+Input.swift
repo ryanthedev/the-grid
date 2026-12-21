@@ -411,21 +411,33 @@ extension MessageHandler {
                 }
                 // Revalidate receipt freshness synchronously at the execution boundary
                 // on the synthesis serial queue right before calling `work(synthesizer, guarded)`.
-                // Uses a seqlock check (revBefore -> snapshot -> revAfter) with a synchronous
-                // thread-safe freshness snapshot/provider so the synthesis queue never deadlocks
-                // and catches any geometry revision or display state change before or during the read.
+                // Captures (geometryRevision, ObserveFreshnessSnapshot) coherently under
+                // `liveGeometryNotifier`'s revision lock for `ObserveFreshnessProviding`
+                // (or uses a seqlock check `revBefore -> provider() -> revAfter` for custom
+                // injected providers) so the synthesis queue never deadlocks and can never
+                // observe a post-update display/space snapshot paired with an old revision.
                 var activeDisplayFrames = frames
                 if let receipt {
-                    let revBefore = liveGeometryNotifier?.currentRevision
+                    let revBefore: Int?
                     let liveSnapshot: ObserveFreshnessSnapshot?
+                    let revAfter: Int?
                     if let customProvider = liveFreshnessProvider {
+                        revBefore = liveGeometryNotifier?.currentRevision
                         liveSnapshot = customProvider()
-                    } else if let provider = stateProvider as? ObserveFreshnessProviding {
-                        liveSnapshot = provider.currentFreshnessSnapshot()
+                        revAfter = liveGeometryNotifier?.currentRevision
+                    } else if let provider = stateProvider as? ObserveFreshnessProviding,
+                              let notifier = liveGeometryNotifier {
+                        let coherent = notifier.withCurrentRevision { currentRev in
+                            (currentRev, provider.currentFreshnessSnapshot())
+                        }
+                        revBefore = coherent.0
+                        liveSnapshot = coherent.1
+                        revAfter = coherent.0
                     } else {
-                        liveSnapshot = nil
+                        revBefore = liveGeometryNotifier?.currentRevision
+                        liveSnapshot = (stateProvider as? ObserveFreshnessProviding)?.currentFreshnessSnapshot()
+                        revAfter = liveGeometryNotifier?.currentRevision
                     }
-                    let revAfter = liveGeometryNotifier?.currentRevision
                     do {
                         guard let revBefore, let revAfter else {
                             throw ObserveReceiptError.staleReceipt(

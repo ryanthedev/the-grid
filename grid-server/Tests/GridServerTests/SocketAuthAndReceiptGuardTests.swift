@@ -1165,6 +1165,7 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
                     "sourceRectPt": {"x": 0, "y": 0, "width": 1440, "height": 900},
                     "imagePx": {"width": 2880, "height": 1800},
                     "scale": 2.0,
+                    "ptsNs": 123456789000,
                     "redactions": \(redactionsLiteral)
                   }
                 }
@@ -1783,5 +1784,584 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
         ])
         XCTAssertNil(stableResp.error, "stable seqlock read with matching revision must succeed")
         XCTAssertEqual(synth.actions, [.click(CGPoint(x: 200, y: 200), .left, 1)])
+    }
+
+    // MARK: - 7. Required Positive Finite Scale, Exact UInt32 ImageSize, Signed Int64 ptsNs, and Atomic Freshness Publication
+
+    func testMissingNullOrInvalidScaleFailsClosedWith32602() throws {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+
+        // 1. Missing `scale` key must fail closed with -32602.
+        var missingScale = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        missingScale.removeValue(forKey: "scale")
+        let missingResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 100,
+            "y": 100,
+            "receipt": missingScale
+        ])
+        XCTAssertEqual(missingResp.error?.code, -32602, "missing scale must fail closed with -32602")
+
+        // 2. Explicit null, non-numeric, non-finite, zero, and negative scale values must fail closed.
+        let badScaleValues: [(String, Any)] = [
+            ("NSNull", NSNull()),
+            ("Optional.none", Optional<Any>.none as Any),
+            ("string", "2.0"),
+            ("bool", true),
+            ("zero", 0.0),
+            ("negative", -2.0),
+            ("NaN", Double.nan),
+            ("Infinity", Double.infinity),
+            ("-Infinity", -Double.infinity)
+        ]
+        for (label, badScale) in badScaleValues {
+            let badReceipt = makeReceiptDict(
+                geometryRevision: 5,
+                displayUuid: "DISP-PRIMARY",
+                spaceId: 42,
+                scale: badScale
+            )
+            let resp = dispatchRPC(handler, method: "input.mouse.click", params: [
+                "x": 100,
+                "y": 100,
+                "receipt": badReceipt
+            ])
+            XCTAssertEqual(resp.error?.code, -32602, "scale=\(label) must fail closed with -32602")
+        }
+
+        // 3. Real JSON wire payloads with omitted scale and explicit `"scale": null`.
+        let wireCases: [(String, String)] = [
+            ("missing", ""),
+            ("null", "\"scale\": null,")
+        ]
+        for (label, scaleField) in wireCases {
+            let wireJSON = """
+            {
+              "type": "request",
+              "request": {
+                "id": "bad-scale-\(label)",
+                "method": "input.mouse.click",
+                "params": {
+                  "x": 100,
+                  "y": 100,
+                  "receipt": {
+                    "receiptId": "rcpt-bad-scale",
+                    "geometryRevision": 5,
+                    "displayUuid": "DISP-PRIMARY",
+                    "spaceId": 42,
+                    "sourceRectPt": {"x": 0, "y": 0, "width": 1440, "height": 900},
+                    "imagePx": {"width": 2880, "height": 1800},
+                    \(scaleField)
+                    "redactions": [],
+                    "ptsNs": 123456789000
+                  }
+                }
+              }
+            }
+            """
+            let decoded = try decodeMessage(Data(wireJSON.utf8))
+            guard let req = decoded.request else {
+                XCTFail("expected decoded request for scale=\(label)")
+                return
+            }
+            let exp = expectation(description: "wire scale \(label)")
+            var response: Response?
+            handler.handle(request: req) { resp in
+                response = resp
+                exp.fulfill()
+            }
+            wait(for: [exp], timeout: 2.0)
+            XCTAssertEqual(response?.error?.code, -32602, "JSON wire scale=\(label) must fail closed with -32602")
+        }
+
+        XCTAssertTrue(synth.actions.isEmpty, "rejected scale receipts must synthesize ZERO input")
+    }
+
+    func testImagePxRequiresExactPositiveUInt32Dimensions() throws {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+
+        let badImageSizes: [(String, [String: Any])] = [
+            ("fractional width 0.5", ["width": 0.5, "height": 1800]),
+            ("fractional width 100.5", ["width": 100.5, "height": 1800]),
+            ("fractional height 100.5", ["width": 2880, "height": 100.5]),
+            ("zero width", ["width": 0, "height": 1800]),
+            ("zero height", ["width": 2880, "height": 0]),
+            ("negative width", ["width": -1, "height": 1800]),
+            ("NaN width", ["width": Double.nan, "height": 1800]),
+            ("Infinity height", ["width": 2880, "height": Double.infinity]),
+            ("exceeds UInt32.max (Int64)", ["width": Int64(4_294_967_296), "height": 1800]),
+            ("exceeds UInt32.max (Double)", ["width": 4_294_967_296.0, "height": 1800]),
+            ("height exceeds UInt32.max", ["width": 2880, "height": UInt64(4_294_967_296)]),
+            ("bool width", ["width": true, "height": 1800]),
+            ("string width", ["width": "2880", "height": 1800]),
+            ("null width", ["width": NSNull(), "height": 1800])
+        ]
+
+        for (label, badSize) in badImageSizes {
+            let receipt = makeReceiptDict(
+                geometryRevision: 5,
+                displayUuid: "DISP-PRIMARY",
+                spaceId: 42,
+                imagePx: badSize
+            )
+            let resp = dispatchRPC(handler, method: "input.mouse.click", params: [
+                "imageX": 1,
+                "imageY": 1,
+                "receipt": receipt
+            ])
+            XCTAssertEqual(resp.error?.code, -32602, "imagePx case '\(label)' must fail closed with -32602")
+        }
+
+        // JSON wire payloads for fractional (0.5, 100.5) and out-of-range (4294967296).
+        for (label, sizeJSON) in [
+            ("width=0.5", "{\"width\": 0.5, \"height\": 1800}"),
+            ("width=100.5", "{\"width\": 100.5, \"height\": 1800}"),
+            ("width=4294967296", "{\"width\": 4294967296, \"height\": 1800}")
+        ] {
+            let wireJSON = """
+            {
+              "type": "request",
+              "request": {
+                "id": "bad-img-\(label)",
+                "method": "input.mouse.click",
+                "params": {
+                  "imageX": 1,
+                  "imageY": 1,
+                  "receipt": {
+                    "receiptId": "rcpt-bad-img",
+                    "geometryRevision": 5,
+                    "displayUuid": "DISP-PRIMARY",
+                    "spaceId": 42,
+                    "sourceRectPt": {"x": 0, "y": 0, "width": 1440, "height": 900},
+                    "imagePx": \(sizeJSON),
+                    "scale": 2.0,
+                    "redactions": [],
+                    "ptsNs": 123456789000
+                  }
+                }
+              }
+            }
+            """
+            let decoded = try decodeMessage(Data(wireJSON.utf8))
+            guard let req = decoded.request else {
+                XCTFail("expected decoded request for \(label)")
+                return
+            }
+            let exp = expectation(description: "wire imagePx \(label)")
+            var response: Response?
+            handler.handle(request: req) { resp in
+                response = resp
+                exp.fulfill()
+            }
+            wait(for: [exp], timeout: 2.0)
+            XCTAssertEqual(response?.error?.code, -32602, "JSON wire imagePx \(label) must fail closed with -32602")
+        }
+
+        XCTAssertTrue(synth.actions.isEmpty, "invalid imagePx dimensions must synthesize ZERO input")
+
+        // Control: exact UInt32.max (4294967295) is accepted.
+        let maxValidReceipt = makeReceiptDict(
+            geometryRevision: 5,
+            displayUuid: "DISP-PRIMARY",
+            spaceId: 42,
+            imagePx: ["width": UInt32.max, "height": UInt32.max]
+        )
+        let okResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "imageX": 0,
+            "imageY": 0,
+            "receipt": maxValidReceipt
+        ])
+        XCTAssertNil(okResp.error, "exact UInt32.max imagePx must be accepted")
+        XCTAssertEqual(synth.actions, [.click(CGPoint(x: 0.0, y: 0.0), .left, 1)])
+    }
+
+    func testSignedInt64PtsNsGridStudioReceiptCompatibility() throws {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 7
+        )
+
+        // 1. Serialized grid-studio ObserveReceipt wire payload with negative signed i64 ptsNs.
+        let negativeWireJSON = """
+        {
+          "type": "request",
+          "request": {
+            "id": "grid-studio-neg-pts",
+            "method": "input.mouse.click",
+            "params": {
+              "imageX": 400,
+              "imageY": 600,
+              "receipt": {
+                "receiptId": "rcpt-studio-neg-1",
+                "geometryRevision": 7,
+                "policyRevision": 3,
+                "displayUuid": "DISP-PRIMARY",
+                "spaceId": 42,
+                "sourceRectPt": {"x": 0, "y": 0, "width": 1440, "height": 900},
+                "imagePx": {"width": 2880, "height": 1800},
+                "scale": 2.0,
+                "redactions": [
+                  {"rectPt": {"x": 800, "y": 600, "width": 100, "height": 50}, "tier": "hard", "reason": "secret"}
+                ],
+                "staleAfterMs": 3000,
+                "ptsNs": -42500000
+              }
+            }
+          }
+        }
+        """
+        let decoded = try decodeMessage(Data(negativeWireJSON.utf8))
+        guard let wireRequest = decoded.request else {
+            XCTFail("expected decoded grid-studio request")
+            return
+        }
+        let parsedReceipt = try ObserveReceiptGuard.parseOptionalReceipt(from: wireRequest.params)
+        XCTAssertEqual(parsedReceipt?.ptsNs, -42_500_000, "negative i64 ptsNs must preserve exact signed Int64 value")
+
+        let exp = expectation(description: "wire negative ptsNs rpc")
+        var wireResponse: Response?
+        handler.handle(request: wireRequest) { resp in
+            wireResponse = resp
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertNil(wireResponse?.error, "grid-studio receipt with negative ptsNs must succeed")
+        XCTAssertEqual(synth.actions, [.click(CGPoint(x: 200.0, y: 300.0), .left, 1)])
+
+        // 2. Boundary signed Int64 values (Int64.min, 0, Int64.max) are accepted.
+        for validPts: Int64 in [Int64.min, -1, 0, Int64.max] {
+            let receipt = makeReceiptDict(geometryRevision: 7, displayUuid: "DISP-PRIMARY", spaceId: 42, ptsNs: validPts)
+            let parsed = try ObserveReceiptGuard.parseReceipt(from: receipt)
+            XCTAssertEqual(parsed.ptsNs, validPts)
+        }
+
+        // 3. Fractional, non-integer, null, missing, and > Int64.max ptsNs must fail closed with -32602.
+        var missingPts = makeReceiptDict(geometryRevision: 7, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        missingPts.removeValue(forKey: "ptsNs")
+        XCTAssertEqual(
+            dispatchRPC(handler, method: "input.mouse.click", params: ["x": 100, "y": 100, "receipt": missingPts]).error?.code,
+            -32602,
+            "missing ptsNs must fail closed with -32602"
+        )
+
+        let badPtsValues: [(String, Any)] = [
+            ("NSNull", NSNull()),
+            ("Optional.none", Optional<Any>.none as Any),
+            ("positive fractional", 12.5),
+            ("negative fractional", -0.5),
+            ("string", "-42500000"),
+            ("bool", false),
+            ("NaN", Double.nan),
+            ("Infinity", Double.infinity),
+            ("exceeds Int64.max", UInt64.max)
+        ]
+        for (label, badPts) in badPtsValues {
+            let badReceipt = makeReceiptDict(geometryRevision: 7, displayUuid: "DISP-PRIMARY", spaceId: 42, ptsNs: badPts)
+            let resp = dispatchRPC(handler, method: "input.mouse.click", params: [
+                "x": 100,
+                "y": 100,
+                "receipt": badReceipt
+            ])
+            XCTAssertEqual(resp.error?.code, -32602, "ptsNs=\(label) must fail closed with -32602")
+        }
+
+        XCTAssertEqual(synth.actions.count, 1, "rejected ptsNs receipts must synthesize ZERO additional input")
+    }
+
+    func testDisplayUpdateAtomicallyAdvancesRevisionBeforeOrWithFreshnessSnapshot() async {
+        let previousState = await StateManager.shared.getState()
+        let notifier = GridGeometryNotifier()
+        for _ in 0..<5 {
+            notifier.notifyGeometryChanged(reason: "test.init")
+        }
+
+        let initialDisplay = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        await StateManager.shared.setGeometryNotifier(notifier)
+        await StateManager.shared._test_setState(makeState(displays: [initialDisplay]))
+
+        // 1. Direct guard invariant: a snapshot stamped ahead of currentRevision fails closed.
+        let aheadSnapshot = ObserveFreshnessSnapshot(
+            displays: [
+                "DISP-PRIMARY": ObserveDisplayFreshness(
+                    activeSpaceID: 42,
+                    frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+                    visibleFrame: CGRect(x: 0, y: 25, width: 1920, height: 1055),
+                    backingScaleFactor: 2.0
+                )
+            ],
+            geometryRevision: 6
+        )
+        let parsedRev5 = try! ObserveReceiptGuard.parseReceipt(
+            from: makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        )
+        XCTAssertThrowsError(
+            try ObserveReceiptGuard.validateFreshness(
+                receipt: parsedRev5,
+                currentGeometryRevision: 5,
+                snapshot: aheadSnapshot
+            )
+        ) { error in
+            XCTAssertEqual((error as? ObserveReceiptError)?.rpcCode, -32003)
+        }
+
+        // 2. Deterministic interleaving: inside onEventEmitted, both notifier.currentRevision and
+        //    StateManager.shared.currentFreshnessSnapshot() MUST already reflect the new revision
+        //    and updated bounds / visibleFrame.
+        let obsLock = NSLock()
+        var observedAtEmit: [(rev: Int, liveRev: Int, snapRev: Int?, frame: CGRect?, visibleFrame: CGRect?)] = []
+        var expectedByRevision: [Int: (frame: CGRect, visibleFrame: CGRect)] = [
+            5: (initialDisplay.frame!, initialDisplay.visibleFrame!)
+        ]
+
+        notifier.onEventEmitted = { newRev, _, _ in
+            let liveRev = notifier.currentRevision
+            let snap = StateManager.shared.currentFreshnessSnapshot()
+            let disp = snap.displays["DISP-PRIMARY"]
+            obsLock.withLock {
+                observedAtEmit.append((newRev, liveRev, snap.geometryRevision, disp?.frame, disp?.visibleFrame))
+                if let f = disp?.frame, let vf = disp?.visibleFrame {
+                    expectedByRevision[newRev] = (f, vf)
+                }
+            }
+        }
+
+        // 2a. Execution-boundary end-to-end test: expanding bounds while queued behind a blocker
+        //     must fail closed with -32003 (even though the expanded display still contains old sourceRectPt).
+        let handler = MessageHandler()
+        let synth = FakeInputSynthesizer()
+        handler.inputSynthesizer = synth
+        handler.inputStateProvider = StateManager.shared
+        handler.geometryNotifier = notifier
+        handler.finalizeRegistration()
+
+        let blocker1Entered = DispatchSemaphore(value: 0)
+        let blocker1Release = DispatchSemaphore(value: 0)
+        synth.queue.async {
+            blocker1Entered.signal()
+            blocker1Release.wait()
+        }
+        XCTAssertEqual(blocker1Entered.wait(timeout: .now() + 2.0), .success)
+
+        let click1Done = DispatchSemaphore(value: 0)
+        var click1Resp: Response?
+        let receiptRev5 = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        handler.handle(request: Request(
+            id: "expand-queued",
+            method: "input.mouse.click",
+            params: ["x": AnyCodable(200), "y": AnyCodable(200), "receipt": AnyCodable(receiptRev5)]
+        )) { resp in
+            click1Resp = resp
+            click1Done.signal()
+        }
+        // Let the pre-dispatch Task pass revision 5 and enqueue onto synth.queue.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        var expanded = initialDisplay
+        expanded.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        expanded.visibleFrame = CGRect(x: 0, y: 25, width: 1920, height: 1055)
+        await StateManager.shared._test_applyDisplays([expanded])
+
+        blocker1Release.signal()
+        XCTAssertEqual(click1Done.wait(timeout: .now() + 2.0), .success)
+
+        // 2b. Execution-boundary end-to-end test: visibleFrame-only change (frame & scale unchanged!)
+        //     while queued behind a blocker must ALSO fail closed with -32003.
+        let revBeforeVisibleChange = notifier.currentRevision
+        let blocker2Entered = DispatchSemaphore(value: 0)
+        let blocker2Release = DispatchSemaphore(value: 0)
+        synth.queue.async {
+            blocker2Entered.signal()
+            blocker2Release.wait()
+        }
+        XCTAssertEqual(blocker2Entered.wait(timeout: .now() + 2.0), .success)
+
+        let click2Done = DispatchSemaphore(value: 0)
+        var click2Resp: Response?
+        let receiptRev6 = makeReceiptDict(
+            geometryRevision: revBeforeVisibleChange,
+            displayUuid: "DISP-PRIMARY",
+            spaceId: 42,
+            sourceRectPt: ["x": 0.0, "y": 0.0, "width": 1920.0, "height": 1080.0],
+            imagePx: ["width": 3840, "height": 2160]
+        )
+        handler.handle(request: Request(
+            id: "visible-frame-queued",
+            method: "input.mouse.click",
+            params: ["x": AnyCodable(200), "y": AnyCodable(200), "receipt": AnyCodable(receiptRev6)]
+        )) { resp in
+            click2Resp = resp
+            click2Done.signal()
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        var dockChanged = expanded
+        dockChanged.visibleFrame = CGRect(x: 0, y: 40, width: 1920, height: 1040)
+        await StateManager.shared._test_applyDisplays([dockChanged])
+
+        blocker2Release.signal()
+        XCTAssertEqual(click2Done.wait(timeout: .now() + 2.0), .success)
+
+        // 3. Concurrent writer/reader interleaving stress test across 200 display updates
+        //    (expanding bounds AND changing visibleFrame) verifying a reader NEVER sees
+        //    a post-update snapshot under the pre-update revision.
+        final class InterleaveCounters: @unchecked Sendable {
+            private let lock = NSLock()
+            var stop = false
+            var reads = 0
+            var violations: [String] = []
+            func shouldStop() -> Bool { lock.withLock { stop } }
+            func setStop() { lock.withLock { stop = true } }
+            func recordRead() { lock.withLock { reads += 1 } }
+            func recordViolation(_ msg: String) {
+                lock.withLock {
+                    if violations.count < 10 { violations.append(msg) }
+                }
+            }
+            func summary() -> (Int, [String]) { lock.withLock { (reads, violations) } }
+        }
+
+        let counters = InterleaveCounters()
+        let readerDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInteractive).async {
+            while !counters.shouldStop() {
+                // Seqlock read: revBefore -> snapshot -> revAfter
+                let revBefore = notifier.currentRevision
+                let snap = StateManager.shared.currentFreshnessSnapshot()
+                let revAfter = notifier.currentRevision
+                counters.recordRead()
+
+                if revBefore == revAfter {
+                    if let snapRev = snap.geometryRevision, snapRev != revAfter {
+                        counters.recordViolation(
+                            "seqlock saw snap.geometryRevision=\(snapRev) with stable rev=\(revAfter)"
+                        )
+                    }
+                    // Look up expected display geometry for revAfter once broadcast recorded it.
+                    let expected = obsLock.withLock { expectedByRevision[revAfter] }
+                    if let expected, let disp = snap.displays["DISP-PRIMARY"] {
+                        if disp.frame != expected.frame || disp.visibleFrame != expected.visibleFrame {
+                            counters.recordViolation(
+                                "seqlock saw mismatched display geometry at rev=\(revAfter): got (\(String(describing: disp.frame)), \(String(describing: disp.visibleFrame))) expected (\(expected.frame), \(expected.visibleFrame))"
+                            )
+                        }
+                    }
+                }
+
+                // Coherent atomic read under notifier's revision lock
+                let (atomicRev, atomicSnap) = notifier.withCurrentRevision { rev in
+                    (rev, StateManager.shared.currentFreshnessSnapshot())
+                }
+                if let snapRev = atomicSnap.geometryRevision, snapRev != atomicRev {
+                    counters.recordViolation(
+                        "atomic read saw snap.geometryRevision=\(snapRev) != rev=\(atomicRev)"
+                    )
+                }
+            }
+            readerDone.signal()
+        }
+
+        var current = dockChanged
+        for i in 1...200 {
+            if i % 2 == 1 {
+                // Expand bounds
+                current.frame = CGRect(x: 0, y: 0, width: 1920 + i, height: 1080 + i)
+                current.visibleFrame = CGRect(x: 0, y: 40, width: 1920 + i, height: 1040 + i)
+            } else {
+                // Change visibleFrame only (frame unchanged)
+                let topInset = 25 + (i % 40)
+                current.visibleFrame = CGRect(
+                    x: 0,
+                    y: CGFloat(topInset),
+                    width: current.frame!.width,
+                    height: current.frame!.height - CGFloat(topInset)
+                )
+            }
+            await StateManager.shared._test_applyDisplays([current])
+        }
+
+        counters.setStop()
+        XCTAssertEqual(readerDone.wait(timeout: .now() + 2.0), .success)
+
+        let emittedRecords = obsLock.withLock { observedAtEmit }
+        let (totalReads, violations) = counters.summary()
+
+        // Restore shared singleton state synchronously before asserting/returning.
+        notifier.onEventEmitted = nil
+        await StateManager.shared.setGeometryNotifier(nil)
+        await StateManager.shared._test_setState(previousState)
+
+        XCTAssertEqual(click1Resp?.error?.code, -32003, "queued click during display expansion must fail closed with -32003")
+        XCTAssertEqual(click2Resp?.error?.code, -32003, "queued click during visibleFrame-only change must fail closed with -32003")
+        XCTAssertTrue(synth.actions.isEmpty, "stale queued clicks must synthesize ZERO input")
+        XCTAssertGreaterThanOrEqual(emittedRecords.count, 202)
+        if emittedRecords.count >= 2 {
+            XCTAssertEqual(emittedRecords[0].rev, 6)
+            XCTAssertEqual(emittedRecords[0].liveRev, 6)
+            XCTAssertEqual(emittedRecords[0].snapRev, 6)
+            XCTAssertEqual(emittedRecords[0].frame, CGRect(x: 0, y: 0, width: 1920, height: 1080))
+
+            XCTAssertEqual(emittedRecords[1].rev, 7)
+            XCTAssertEqual(emittedRecords[1].liveRev, 7)
+            XCTAssertEqual(emittedRecords[1].snapRev, 7)
+            XCTAssertEqual(emittedRecords[1].visibleFrame, CGRect(x: 0, y: 40, width: 1920, height: 1040))
+        }
+        XCTAssertGreaterThan(totalReads, 0, "concurrent reader must execute reads during display updates")
+        XCTAssertTrue(violations.isEmpty, "observed torn (revision, snapshot) reads: \(violations)")
+    }
+
+    func testStateManagerSkipsFreshnessRebuildOnUnrelatedWindowMutations() async throws {
+        let previousState = await StateManager.shared.getState()
+        let notifier = GridGeometryNotifier()
+        notifier.notifyGeometryChanged(reason: "test.init")
+
+        let primary = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        var seededState = makeState(displays: [primary])
+        var win = WindowState(id: 9001)
+        win.pid = 1234
+        win.appName = "TestApp"
+        win.title = "Initial"
+        win.frame = CGRect(x: 10, y: 10, width: 400, height: 300)
+        seededState.windows["9001"] = win
+
+        await StateManager.shared.setGeometryNotifier(notifier)
+        await StateManager.shared._test_setState(seededState)
+
+        let baselinePublishes = StateManager.shared._test_freshnessPublishCount
+        let baselineRev = notifier.currentRevision
+
+        // Unrelated window/AX/metadata mutations must NOT rebuild/publish freshness snapshots
+        // or bump geometryRevision.
+        let ctx = EventContext(source: .manual(reason: "test"))
+        try await StateManager.shared.handle(.windowMoved(windowID: 9001, frame: CGRect(x: 50, y: 50, width: 400, height: 300)), context: ctx)
+        try await StateManager.shared.handle(.windowResized(windowID: 9001, frame: CGRect(x: 50, y: 50, width: 600, height: 450)), context: ctx)
+        try await StateManager.shared.handle(.windowTitleChanged(windowID: 9001, title: "Updated Title"), context: ctx)
+        await StateManager.shared.overrideActiveSpace(42)
+        // Re-applying identical display list must also be a no-op.
+        await StateManager.shared._test_applyDisplays([primary])
+
+        let publishesAfterWindowMutations = StateManager.shared._test_freshnessPublishCount
+        let revAfterWindowMutations = notifier.currentRevision
+
+        // Mutating visibleFrame MUST publish once and bump revision once.
+        var updatedDisplay = primary
+        updatedDisplay.visibleFrame = CGRect(x: 0, y: 38, width: 1440, height: 862)
+        await StateManager.shared._test_applyDisplays([updatedDisplay])
+
+        let publishesAfterDisplayChange = StateManager.shared._test_freshnessPublishCount
+        let revAfterDisplayChange = notifier.currentRevision
+
+        // Restore shared singleton state synchronously before asserting/returning.
+        await StateManager.shared.setGeometryNotifier(nil)
+        await StateManager.shared._test_setState(previousState)
+
+        XCTAssertEqual(publishesAfterWindowMutations, baselinePublishes, "unrelated window/AX mutations must not rebuild freshness snapshot")
+        XCTAssertEqual(revAfterWindowMutations, baselineRev, "unrelated window/AX mutations must not bump geometryRevision")
+        XCTAssertEqual(publishesAfterDisplayChange, baselinePublishes + 1, "display visibleFrame change must publish exactly once")
+        XCTAssertEqual(revAfterDisplayChange, baselineRev + 1, "display visibleFrame change must bump geometryRevision once")
     }
 }

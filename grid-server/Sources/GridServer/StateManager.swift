@@ -82,11 +82,7 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
 
     private let freshnessStore = ObserveFreshnessStore()
 
-    private var state: WindowManagerState {
-        didSet {
-            freshnessStore.update(from: state)
-        }
-    }
+    private var state: WindowManagerState
     private let connectionID: Int32
 
     // AX Observers (one per application)
@@ -127,6 +123,7 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
 
     func setGeometryNotifier(_ notifier: GridGeometryNotifier?) {
         self.geometryNotifier = notifier
+        syncFreshnessSnapshotFromState()
     }
 
     // Window blacklist (runtime Set for O(1) lookup)
@@ -249,10 +246,16 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
         return state
     }
 
-    /// Synchronous, lock-protected snapshot of display -> activeSpaceID for
-    /// execution-boundary ObserveReceipt revalidation on `InputSynthesizer.queue`.
+    /// Synchronous, lock-protected snapshot of live display freshness state and its
+    /// coherently published geometry revision for execution-boundary ObserveReceipt
+    /// revalidation on `InputSynthesizer.queue`.
     nonisolated func currentFreshnessSnapshot() -> ObserveFreshnessSnapshot {
         freshnessStore.snapshot()
+    }
+
+    /// Test seam: number of freshness snapshot publications performed by `StateManager`.
+    nonisolated var _test_freshnessPublishCount: Int {
+        freshnessStore.publishCount
     }
 
     /// Override activeSpaceID — used after cross-display moves where the OS
@@ -266,6 +269,7 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
     // triggering real AX/SkyLight queries.
     func _test_setState(_ s: WindowManagerState) {
         state = s
+        syncFreshnessSnapshotFromState()
     }
 
     // _test_applyDisplays: drive the display-refresh transition path deterministically
@@ -296,13 +300,59 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
         return false
     }
 
-    private func applyDisplays(_ displays: [DisplayState]) {
-        let oldDisplays = state.displays
-        state.displays = displays
-        if !oldDisplays.isEmpty,
-           Self.hasDisplayGeometryOrScaleChanged(oldDisplays: oldDisplays, newDisplays: displays) {
-            geometryNotifier?.notifyGeometryChanged(reason: "display.reconfigured")
+    private func syncFreshnessSnapshotFromState() {
+        let nextDisplays = ObserveFreshnessSnapshot.buildDisplays(from: state)
+        if let notifier = geometryNotifier {
+            notifier.withCurrentRevision { [freshnessStore] currentRevision in
+                freshnessStore.publish(
+                    ObserveFreshnessSnapshot(displays: nextDisplays, geometryRevision: currentRevision)
+                )
+            }
+        } else {
+            freshnessStore.publish(
+                ObserveFreshnessSnapshot(displays: nextDisplays, geometryRevision: nil)
+            )
         }
+    }
+
+    /// Publish an updated `ObserveFreshnessSnapshot` ONLY when display geometry
+    /// (frame, visibleFrame, scale), display membership, or active space actually
+    /// changed. Increments `geometryNotifier` atomically under the same lock as
+    /// publishing the snapshot so concurrent readers can NEVER observe a new
+    /// display/space snapshot paired with the pre-update revision.
+    private func publishFreshnessIfChanged(
+        reason: String,
+        bumpRevisionIfHadDisplays: Bool = true
+    ) {
+        let nextDisplays = ObserveFreshnessSnapshot.buildDisplays(from: state)
+        let previousSnapshot = freshnessStore.snapshot()
+        guard previousSnapshot.displays != nextDisplays else {
+            return
+        }
+
+        let shouldBump = bumpRevisionIfHadDisplays && !previousSnapshot.displays.isEmpty
+        if shouldBump, let notifier = geometryNotifier {
+            notifier.notifyGeometryChanged(reason: reason) { [freshnessStore] newRevision in
+                freshnessStore.publish(
+                    ObserveFreshnessSnapshot(displays: nextDisplays, geometryRevision: newRevision)
+                )
+            }
+        } else if let notifier = geometryNotifier {
+            notifier.withCurrentRevision { [freshnessStore] currentRevision in
+                freshnessStore.publish(
+                    ObserveFreshnessSnapshot(displays: nextDisplays, geometryRevision: currentRevision)
+                )
+            }
+        } else {
+            freshnessStore.publish(
+                ObserveFreshnessSnapshot(displays: nextDisplays, geometryRevision: nil)
+            )
+        }
+    }
+
+    private func applyDisplays(_ displays: [DisplayState]) {
+        state.displays = displays
+        publishFreshnessIfChanged(reason: "display.reconfigured")
     }
 
     // FIX 2 / DW-D4 test seams: drive the actor-isolated removal tombstone +
@@ -714,6 +764,7 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
             let newSpaceID = SLSManagedDisplayGetCurrentSpace(connectionID, uuid as CFString)
             state.displays[i].currentSpaceID = newSpaceID
         }
+        publishFreshnessIfChanged(reason: "space.changed")
     }
 
     private func refreshSpaces() {
@@ -779,6 +830,7 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
         }
 
         state.spaces = spaces
+        publishFreshnessIfChanged(reason: "spaces.refreshed")
         jlog("spc.refresh", data: ["count": spaces.count])
     }
 
@@ -2689,6 +2741,7 @@ var windows: [String: WindowState] = [:]
             updateActiveDisplayFromSpaces()
         }
 
+        publishFreshnessIfChanged(reason: "space.destroyed")
         state.metadata.update()
     }
 

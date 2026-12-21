@@ -47,8 +47,8 @@ enum ObserveReceiptError: Error, Equatable, CustomStringConvertible {
 // MARK: - Wire Schema Models
 
 struct ObserveImageSize: Equatable, Sendable {
-    let width: Double
-    let height: Double
+    let width: UInt32
+    let height: UInt32
 }
 
 struct ObserveRedaction: Equatable, Sendable {
@@ -65,10 +65,10 @@ struct ObserveReceipt: Equatable, Sendable {
     let spaceId: UInt64
     let sourceRectPt: CGRect
     let imagePx: ObserveImageSize
-    let scale: Double?
+    let scale: Double
     let redactions: [ObserveRedaction]
     let staleAfterMs: Double?
-    let ptsNs: UInt64?
+    let ptsNs: Int64
 
     /// Translate an image-space pixel coordinate into global Quartz display points
     /// through `sourceRectPt` and `imagePx` (Coordinate Rosetta Stone).
@@ -77,14 +77,16 @@ struct ObserveReceipt: Equatable, Sendable {
         guard imageX.isFinite, imageY.isFinite else {
             throw ObserveReceiptError.invalidCoordinates("image coordinates must be finite")
         }
-        guard imageX >= 0, imageX < imagePx.width,
-              imageY >= 0, imageY < imagePx.height else {
+        let imageWidth = Double(imagePx.width)
+        let imageHeight = Double(imagePx.height)
+        guard imageX >= 0, imageX < imageWidth,
+              imageY >= 0, imageY < imageHeight else {
             throw ObserveReceiptError.invalidCoordinates(
                 "image coordinates (\(imageX), \(imageY)) out of bounds for [0, \(imagePx.width)) x [0, \(imagePx.height))"
             )
         }
-        let globalX = Double(sourceRectPt.origin.x) + (imageX * Double(sourceRectPt.size.width)) / imagePx.width
-        let globalY = Double(sourceRectPt.origin.y) + (imageY * Double(sourceRectPt.size.height)) / imagePx.height
+        let globalX = Double(sourceRectPt.origin.x) + (imageX * Double(sourceRectPt.size.width)) / imageWidth
+        let globalY = Double(sourceRectPt.origin.y) + (imageY * Double(sourceRectPt.size.height)) / imageHeight
         guard globalX.isFinite, globalY.isFinite else {
             throw ObserveReceiptError.invalidCoordinates("translated global coordinates are not finite")
         }
@@ -104,16 +106,34 @@ enum ObserveReceiptTarget: Equatable, Sendable {
 struct ObserveDisplayFreshness: Equatable, Sendable {
     let activeSpaceID: UInt64?
     let frame: CGRect?
+    let visibleFrame: CGRect?
     let backingScaleFactor: Double?
+
+    init(
+        activeSpaceID: UInt64?,
+        frame: CGRect?,
+        visibleFrame: CGRect? = nil,
+        backingScaleFactor: Double?
+    ) {
+        self.activeSpaceID = activeSpaceID
+        self.frame = frame
+        self.visibleFrame = visibleFrame
+        self.backingScaleFactor = backingScaleFactor
+    }
 }
 
 /// Synchronous, thread-safe snapshot of live display state (activeSpaceID, frame,
-/// backingScaleFactor) used to revalidate ObserveReceipt freshness at the execution
-/// boundary on `InputSynthesizer`'s serial queue without hopping onto an actor.
+/// visibleFrame, backingScaleFactor) and its coherently published geometry revision,
+/// used to revalidate ObserveReceipt freshness at the execution boundary on
+/// `InputSynthesizer`'s serial queue without hopping onto an actor.
 struct ObserveFreshnessSnapshot: Equatable, Sendable {
     /// Map of display UUID -> live display freshness state. Absence of a UUID means
     /// the display is not currently present.
     let displays: [String: ObserveDisplayFreshness]
+
+    /// Geometry revision at which this display snapshot was published, when coupled
+    /// to a `GridGeometryNotifier`.
+    let geometryRevision: Int?
 
     /// Convenience view of display UUID -> active space ID (`nil` when the display
     /// exists but has no known active space ID).
@@ -126,25 +146,37 @@ struct ObserveFreshnessSnapshot: Equatable, Sendable {
         displays.values.compactMap { $0.frame }
     }
 
-    init(displays: [String: ObserveDisplayFreshness] = [:]) {
+    init(
+        displays: [String: ObserveDisplayFreshness] = [:],
+        geometryRevision: Int? = nil
+    ) {
         self.displays = displays
+        self.geometryRevision = geometryRevision
     }
 
-    init(state: WindowManagerState) {
+    static func buildDisplays(from state: WindowManagerState) -> [String: ObserveDisplayFreshness] {
         var map: [String: ObserveDisplayFreshness] = [:]
         map.reserveCapacity(state.displays.count)
         for display in state.displays {
             map[display.uuid] = ObserveDisplayFreshness(
                 activeSpaceID: ObserveReceiptGuard.resolveActiveSpaceID(for: display, in: state),
                 frame: display.frame,
+                visibleFrame: display.visibleFrame,
                 backingScaleFactor: display.backingScaleFactor.map { Double($0) }
             )
         }
-        self.displays = map
+        return map
+    }
+
+    init(state: WindowManagerState, geometryRevision: Int? = nil) {
+        self.displays = Self.buildDisplays(from: state)
+        self.geometryRevision = geometryRevision
     }
 }
 
 /// Synchronous freshness snapshot provider safe to call from `InputSynthesizer.queue`.
+/// Implementations must perform a pure lock-protected read and never call back into
+/// `GridGeometryNotifier`.
 protocol ObserveFreshnessProviding: AnyObject, Sendable {
     func currentFreshnessSnapshot() -> ObserveFreshnessSnapshot
 }
@@ -154,20 +186,30 @@ protocol ObserveFreshnessProviding: AnyObject, Sendable {
 final class ObserveFreshnessStore: @unchecked Sendable {
     private let lock = NSLock()
     private var latest: ObserveFreshnessSnapshot
+    private var _publishCount: Int = 0
 
     init(initial: ObserveFreshnessSnapshot = ObserveFreshnessSnapshot()) {
         self.latest = initial
     }
 
-    func update(from state: WindowManagerState) {
-        let next = ObserveFreshnessSnapshot(state: state)
+    func publish(_ snapshot: ObserveFreshnessSnapshot) {
         lock.withLock {
-            latest = next
+            latest = snapshot
+            _publishCount += 1
         }
+    }
+
+    func update(from state: WindowManagerState, geometryRevision: Int? = nil) {
+        let next = ObserveFreshnessSnapshot(state: state, geometryRevision: geometryRevision)
+        publish(next)
     }
 
     func snapshot() -> ObserveFreshnessSnapshot {
         lock.withLock { latest }
+    }
+
+    var publishCount: Int {
+        lock.withLock { _publishCount }
     }
 }
 
@@ -228,24 +270,21 @@ enum ObserveReceiptGuard {
         }
         let sourceRectPt = try parseValidRect(rawSourceRect, fieldName: "sourceRectPt")
 
-        // imagePx (required {width, height}, finite and strictly positive)
+        // imagePx (required {width, height}, positive UInt32 pixel dimensions)
         guard let rawImagePx = dict["imagePx"] else {
             throw ObserveReceiptError.invalidReceipt("invalid receipt: imagePx is required")
         }
         let imagePx = try parseValidImageSize(rawImagePx, fieldName: "imagePx")
 
-        // scale (optional finite positive number)
-        let scale: Double?
-        if let rawScale = dict["scale"], !isNullValue(unwrap(rawScale)) {
-            guard let parsed = extractFiniteDouble(rawScale), parsed > 0 else {
-                throw ObserveReceiptError.invalidReceipt("invalid receipt: scale must be finite and > 0")
-            }
-            scale = parsed
-        } else {
-            scale = nil
+        // scale (required positive finite number; grid-studio always emits scale > 0)
+        guard let rawScale = dict["scale"],
+              !isNullValue(unwrap(rawScale)),
+              let scale = extractFiniteDouble(rawScale),
+              scale > 0 else {
+            throw ObserveReceiptError.invalidReceipt("invalid receipt: scale is required and must be finite and > 0")
         }
 
-        // redactions (optional array of {rectPt, tier, reason}; invalid items fail closed)
+        // redactions (optional array of {rectPt, tier, reason}; explicit null or non-array fails closed)
         let redactions = try parseRedactions(dict["redactions"])
 
         // staleAfterMs (optional finite number >= 0)
@@ -259,8 +298,12 @@ enum ObserveReceiptGuard {
             staleAfterMs = nil
         }
 
-        // ptsNs (optional non-negative integer)
-        let ptsNs = try parseOptionalUInt64(dict, keys: ["ptsNs"], fieldName: "ptsNs")
+        // ptsNs (required signed 64-bit integer matching grid-studio i64 wire type)
+        guard let rawPtsNs = dict["ptsNs"],
+              !isNullValue(unwrap(rawPtsNs)),
+              let ptsNs = extractInt64(rawPtsNs) else {
+            throw ObserveReceiptError.invalidReceipt("invalid receipt: ptsNs is required and must be a signed 64-bit integer")
+        }
 
         return ObserveReceipt(
             receiptId: receiptId,
@@ -404,6 +447,11 @@ enum ObserveReceiptGuard {
                 "ERR_STALE_RECEIPT: current geometry revision is unavailable"
             )
         }
+        if let snapshotRevision = snapshot.geometryRevision, snapshotRevision > currentGeometryRevision {
+            throw ObserveReceiptError.staleReceipt(
+                "ERR_STALE_RECEIPT: freshness snapshot revision \(snapshotRevision) is ahead of current revision \(currentGeometryRevision)"
+            )
+        }
         guard receipt.geometryRevision == UInt64(currentGeometryRevision) else {
             throw ObserveReceiptError.staleReceipt(
                 "ERR_STALE_RECEIPT: receipt geometryRevision \(receipt.geometryRevision) != current \(currentGeometryRevision)"
@@ -431,16 +479,14 @@ enum ObserveReceiptGuard {
             )
         }
 
-        // Catch backing scale changes immediately when the receipt specifies a scale.
-        if let receiptScale = receipt.scale {
-            guard let liveScale = display.backingScaleFactor,
-                  liveScale.isFinite,
-                  liveScale > 0,
-                  abs(liveScale - receiptScale) <= 1e-6 else {
-                throw ObserveReceiptError.staleReceipt(
-                    "ERR_STALE_RECEIPT: display \(receipt.displayUuid) backingScaleFactor \(String(describing: display.backingScaleFactor)) != receipt scale \(receiptScale)"
-                )
-            }
+        // Catch backing scale changes immediately.
+        guard let liveScale = display.backingScaleFactor,
+              liveScale.isFinite,
+              liveScale > 0,
+              abs(liveScale - receipt.scale) <= 1e-6 else {
+            throw ObserveReceiptError.staleReceipt(
+                "ERR_STALE_RECEIPT: display \(receipt.displayUuid) backingScaleFactor \(String(describing: display.backingScaleFactor)) != receipt scale \(receipt.scale)"
+            )
         }
     }
 
@@ -748,12 +794,14 @@ enum ObserveReceiptGuard {
         guard let dict = asDictionary(unwrap(raw)) else {
             throw ObserveReceiptError.invalidReceipt("invalid receipt: \(fieldName) must be an object")
         }
-        guard let width = extractFiniteDouble(dict["width"]),
-              let height = extractFiniteDouble(dict["height"]) else {
-            throw ObserveReceiptError.invalidReceipt("invalid receipt: \(fieldName) must have finite width and height")
-        }
-        guard width > 0, height > 0 else {
-            throw ObserveReceiptError.invalidReceipt("invalid receipt: \(fieldName) width and height must be > 0")
+        guard let rawWidth = dict["width"],
+              let rawHeight = dict["height"],
+              let width = extractUInt32(rawWidth),
+              let height = extractUInt32(rawHeight),
+              width > 0, height > 0 else {
+            throw ObserveReceiptError.invalidReceipt(
+                "invalid receipt: \(fieldName) width and height must be positive UInt32 integers (1...\(UInt32.max))"
+            )
         }
         return ObserveImageSize(width: width, height: height)
     }
@@ -940,6 +988,80 @@ enum ObserveReceiptGuard {
         }
         guard let d, d.isFinite else { return nil }
         return d
+    }
+
+    private static func extractUInt32(_ raw: Any) -> UInt32? {
+        let value = unwrap(raw)
+        if isNullValue(value) || value is Bool { return nil }
+        if let num = value as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+            return nil
+        }
+        switch value {
+        case let v as UInt32: return v
+        case let v as UInt64: return UInt32(exactly: v)
+        case let v as UInt: return UInt32(exactly: v)
+        case let v as Int: return UInt32(exactly: v)
+        case let v as Int64: return UInt32(exactly: v)
+        case let v as Int32: return UInt32(exactly: v)
+        case let v as Double:
+            guard v.isFinite else { return nil }
+            return UInt32(exactly: v)
+        case let v as Float:
+            guard v.isFinite else { return nil }
+            return UInt32(exactly: Double(v))
+        case let v as CGFloat:
+            guard v.isFinite else { return nil }
+            return UInt32(exactly: Double(v))
+        case let v as NSNumber:
+            if !CFNumberIsFloatType(v) {
+                if String(cString: v.objCType) == "Q" {
+                    return UInt32(exactly: v.uint64Value)
+                }
+                return UInt32(exactly: v.int64Value)
+            }
+            let d = v.doubleValue
+            guard d.isFinite else { return nil }
+            return UInt32(exactly: d)
+        default:
+            return nil
+        }
+    }
+
+    private static func extractInt64(_ raw: Any) -> Int64? {
+        let value = unwrap(raw)
+        if isNullValue(value) || value is Bool { return nil }
+        if let num = value as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+            return nil
+        }
+        switch value {
+        case let v as Int64: return v
+        case let v as Int: return Int64(exactly: v)
+        case let v as Int32: return Int64(v)
+        case let v as UInt64: return Int64(exactly: v)
+        case let v as UInt: return Int64(exactly: v)
+        case let v as UInt32: return Int64(v)
+        case let v as Double:
+            guard v.isFinite else { return nil }
+            return Int64(exactly: v)
+        case let v as Float:
+            guard v.isFinite else { return nil }
+            return Int64(exactly: Double(v))
+        case let v as CGFloat:
+            guard v.isFinite else { return nil }
+            return Int64(exactly: Double(v))
+        case let v as NSNumber:
+            if !CFNumberIsFloatType(v) {
+                if String(cString: v.objCType) == "Q" {
+                    return Int64(exactly: v.uint64Value)
+                }
+                return v.int64Value
+            }
+            let d = v.doubleValue
+            guard d.isFinite else { return nil }
+            return Int64(exactly: d)
+        default:
+            return nil
+        }
     }
 
     private static func extractUInt64(_ raw: Any) -> UInt64? {
