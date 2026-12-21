@@ -99,26 +99,48 @@ enum ObserveReceiptTarget: Equatable, Sendable {
     case segment(from: CGPoint, to: CGPoint)
 }
 
-/// Synchronous, thread-safe snapshot of live display -> activeSpaceID state
-/// used to revalidate ObserveReceipt freshness at the execution boundary on
-/// `InputSynthesizer`'s serial queue without hopping onto an actor.
-struct ObserveFreshnessSnapshot: Equatable, Sendable {
-    /// Map of display UUID -> active space ID (`nil` when the display exists
-    /// but has no known active space ID). Absence of a UUID means the display
-    /// is not currently present.
-    let activeSpaceByDisplay: [String: UInt64?]
+/// Per-display live freshness properties captured synchronously for ObserveReceipt
+/// revalidation at both pre-dispatch and execution-boundary checkpoints.
+struct ObserveDisplayFreshness: Equatable, Sendable {
+    let activeSpaceID: UInt64?
+    let frame: CGRect?
+    let backingScaleFactor: Double?
+}
 
-    init(activeSpaceByDisplay: [String: UInt64?]) {
-        self.activeSpaceByDisplay = activeSpaceByDisplay
+/// Synchronous, thread-safe snapshot of live display state (activeSpaceID, frame,
+/// backingScaleFactor) used to revalidate ObserveReceipt freshness at the execution
+/// boundary on `InputSynthesizer`'s serial queue without hopping onto an actor.
+struct ObserveFreshnessSnapshot: Equatable, Sendable {
+    /// Map of display UUID -> live display freshness state. Absence of a UUID means
+    /// the display is not currently present.
+    let displays: [String: ObserveDisplayFreshness]
+
+    /// Convenience view of display UUID -> active space ID (`nil` when the display
+    /// exists but has no known active space ID).
+    var activeSpaceByDisplay: [String: UInt64?] {
+        displays.mapValues { $0.activeSpaceID }
+    }
+
+    /// Live display frames in this snapshot.
+    var displayFrames: [CGRect] {
+        displays.values.compactMap { $0.frame }
+    }
+
+    init(displays: [String: ObserveDisplayFreshness] = [:]) {
+        self.displays = displays
     }
 
     init(state: WindowManagerState) {
-        var map: [String: UInt64?] = [:]
+        var map: [String: ObserveDisplayFreshness] = [:]
         map.reserveCapacity(state.displays.count)
         for display in state.displays {
-            map[display.uuid] = ObserveReceiptGuard.resolveActiveSpaceID(for: display, in: state)
+            map[display.uuid] = ObserveDisplayFreshness(
+                activeSpaceID: ObserveReceiptGuard.resolveActiveSpaceID(for: display, in: state),
+                frame: display.frame,
+                backingScaleFactor: display.backingScaleFactor.map { Double($0) }
+            )
         }
-        self.activeSpaceByDisplay = map
+        self.displays = map
     }
 }
 
@@ -133,7 +155,7 @@ final class ObserveFreshnessStore: @unchecked Sendable {
     private let lock = NSLock()
     private var latest: ObserveFreshnessSnapshot
 
-    init(initial: ObserveFreshnessSnapshot = ObserveFreshnessSnapshot(activeSpaceByDisplay: [:])) {
+    init(initial: ObserveFreshnessSnapshot = ObserveFreshnessSnapshot()) {
         self.latest = initial
     }
 
@@ -304,12 +326,21 @@ enum ObserveReceiptGuard {
 
         if hasAnyGlobal {
             guard hasGlobalX && hasGlobalY else {
+                // Preserve legacy receipt-free behavior on optional-point RPCs
+                // (click/scroll): a partial (x-only or y-only) pair resolves to nil
+                // and falls back to the current cursor position.
+                if receipt == nil && !required {
+                    return nil
+                }
                 throw ObserveReceiptError.invalidCoordinates(
                     "both \(xKey) and \(yKey) must be provided together"
                 )
             }
             guard let x = extractFiniteParamDouble(params, xKey),
                   let y = extractFiniteParamDouble(params, yKey) else {
+                if receipt == nil && !required {
+                    return nil
+                }
                 throw ObserveReceiptError.invalidCoordinates(
                     "\(xKey) and \(yKey) must be finite numbers"
                 )
@@ -374,16 +405,37 @@ enum ObserveReceiptGuard {
             )
         }
 
-        guard let activeSpaceEntry = snapshot.activeSpaceByDisplay[receipt.displayUuid] else {
+        guard let display = snapshot.displays[receipt.displayUuid] else {
             throw ObserveReceiptError.staleReceipt(
                 "ERR_STALE_RECEIPT: display \(receipt.displayUuid) not found"
             )
         }
 
-        guard let activeSpaceID = activeSpaceEntry, activeSpaceID == receipt.spaceId else {
+        guard let activeSpaceID = display.activeSpaceID, activeSpaceID == receipt.spaceId else {
             throw ObserveReceiptError.staleReceipt(
-                "ERR_STALE_RECEIPT: display \(receipt.displayUuid) activeSpaceID \(activeSpaceEntry ?? 0) != receipt spaceId \(receipt.spaceId)"
+                "ERR_STALE_RECEIPT: display \(receipt.displayUuid) activeSpaceID \(display.activeSpaceID ?? 0) != receipt spaceId \(receipt.spaceId)"
             )
+        }
+
+        // Catch display resolution or arrangement changes immediately, even before
+        // GridReconciler's 300ms debounced geometry revision bump completes.
+        guard let liveFrame = display.frame,
+              rect(liveFrame, contains: receipt.sourceRectPt) else {
+            throw ObserveReceiptError.staleReceipt(
+                "ERR_STALE_RECEIPT: display \(receipt.displayUuid) live frame \(String(describing: display.frame)) does not contain receipt sourceRectPt \(receipt.sourceRectPt)"
+            )
+        }
+
+        // Catch backing scale changes immediately when the receipt specifies a scale.
+        if let receiptScale = receipt.scale {
+            guard let liveScale = display.backingScaleFactor,
+                  liveScale.isFinite,
+                  liveScale > 0,
+                  abs(liveScale - receiptScale) <= 1e-6 else {
+                throw ObserveReceiptError.staleReceipt(
+                    "ERR_STALE_RECEIPT: display \(receipt.displayUuid) backingScaleFactor \(String(describing: display.backingScaleFactor)) != receipt scale \(receiptScale)"
+                )
+            }
         }
     }
 
@@ -436,6 +488,37 @@ enum ObserveReceiptGuard {
         let px = Double(point.x)
         let py = Double(point.y)
         return px >= minX && px <= maxX && py >= minY && py <= maxY
+    }
+
+    /// Fail-closed closed-interval rect containment check (`inner` fully inside `outer`).
+    static func rect(_ outer: CGRect, contains inner: CGRect) -> Bool {
+        guard outer.origin.x.isFinite, outer.origin.y.isFinite,
+              outer.size.width.isFinite, outer.size.height.isFinite,
+              outer.size.width > 0, outer.size.height > 0,
+              inner.origin.x.isFinite, inner.origin.y.isFinite,
+              inner.size.width.isFinite, inner.size.height.isFinite,
+              inner.size.width > 0, inner.size.height > 0 else {
+            return false
+        }
+        let outerMinX = Double(outer.origin.x)
+        let outerMaxX = Double(outer.origin.x + outer.size.width)
+        let outerMinY = Double(outer.origin.y)
+        let outerMaxY = Double(outer.origin.y + outer.size.height)
+
+        let innerMinX = Double(inner.origin.x)
+        let innerMaxX = Double(inner.origin.x + inner.size.width)
+        let innerMinY = Double(inner.origin.y)
+        let innerMaxY = Double(inner.origin.y + inner.size.height)
+
+        guard outerMaxX.isFinite, outerMaxY.isFinite,
+              innerMaxX.isFinite, innerMaxY.isFinite else {
+            return false
+        }
+
+        return innerMinX >= outerMinX
+            && innerMinY >= outerMinY
+            && innerMaxX <= outerMaxX
+            && innerMaxY <= outerMaxY
     }
 
     /// Exact conservative closed-rectangle vs closed-segment intersection without
@@ -634,9 +717,12 @@ enum ObserveReceiptGuard {
     }
 
     private static func parseRedactions(_ raw: Any?) throws -> [ObserveRedaction] {
+        // Only default to [] when the 'redactions' key is absent from the receipt object.
         guard let raw else { return [] }
         let unwrapped = unwrap(raw)
-        if isNullValue(unwrapped) { return [] }
+        if isNullValue(unwrapped) {
+            throw ObserveReceiptError.invalidReceipt("invalid receipt: redactions must be an array, not null")
+        }
         guard let items = unwrapped as? [Any] else {
             throw ObserveReceiptError.invalidReceipt("invalid receipt: redactions must be an array")
         }

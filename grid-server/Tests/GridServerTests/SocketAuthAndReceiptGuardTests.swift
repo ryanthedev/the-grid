@@ -767,15 +767,238 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
 
     func testStateManagerPublishesSynchronousFreshnessSnapshot() async {
         let previous = await StateManager.shared.getState()
-        defer {
-            Task { await StateManager.shared._test_setState(previous) }
-        }
+        let expectedFrame = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let testState = makeState(displays: [makePrimaryDisplay(uuid: "DISP-SYNC-TEST", spaceID: 555)])
         await StateManager.shared._test_setState(testState)
 
         // Synchronous nonisolated read safe from InputSynthesizer.queue.
         let snapshot = StateManager.shared.currentFreshnessSnapshot()
+
+        // Restore synchronously before asserting/returning (never an un-awaited Task in defer).
+        await StateManager.shared._test_setState(previous)
+
         XCTAssertEqual(snapshot.activeSpaceByDisplay["DISP-SYNC-TEST"], .some(555))
+        XCTAssertEqual(snapshot.displays["DISP-SYNC-TEST"]?.frame, expectedFrame)
+        XCTAssertEqual(snapshot.displays["DISP-SYNC-TEST"]?.backingScaleFactor, 2.0)
+    }
+
+    func testDisplayResolutionAndScaleChangeWithoutRevisionBumpFailsClosedWith32003() {
+        // 1. Pre-dispatch resolution shrink during the 300ms reconcile window (geometryRevision stays 5).
+        let (handler, synth, stateProvider, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        let receipt = makeReceiptDict(
+            geometryRevision: 5,
+            displayUuid: "DISP-PRIMARY",
+            spaceId: 42,
+            sourceRectPt: ["x": 0.0, "y": 0.0, "width": 1440.0, "height": 900.0],
+            imagePx: ["width": 2880.0, "height": 1800.0],
+            scale: 2.0
+        )
+
+        var shrunkDisplay = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        shrunkDisplay.frame = CGRect(x: 0, y: 0, width: 1280, height: 800)
+        stateProvider.setState(makeState(displays: [shrunkDisplay]))
+
+        let shrunkResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "imageX": 200,
+            "imageY": 200,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(shrunkResp.error?.code, -32003, "resolution shrink before revision bump must fail closed with ERR_STALE_RECEIPT")
+        XCTAssertTrue(synth.actions.isEmpty)
+
+        // 2. Pre-dispatch display origin shift during the 300ms reconcile window (geometryRevision stays 5).
+        var shiftedDisplay = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        shiftedDisplay.frame = CGRect(x: 200, y: 0, width: 1440, height: 900)
+        stateProvider.setState(makeState(displays: [shiftedDisplay]))
+
+        let shiftedResp = dispatchRPC(handler, method: "input.mouse.move", params: [
+            "x": 300,
+            "y": 300,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(shiftedResp.error?.code, -32003, "display origin shift before revision bump must fail closed with ERR_STALE_RECEIPT")
+        XCTAssertTrue(synth.actions.isEmpty)
+
+        // 3. Pre-dispatch backingScaleFactor change (2.0 -> 1.0) while geometryRevision stays 5.
+        var rescaledDisplay = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        rescaledDisplay.backingScaleFactor = 1.0
+        stateProvider.setState(makeState(displays: [rescaledDisplay]))
+
+        let rescaledResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 100,
+            "y": 100,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(rescaledResp.error?.code, -32003, "backingScaleFactor change before revision bump must fail closed with ERR_STALE_RECEIPT")
+        XCTAssertTrue(synth.actions.isEmpty)
+    }
+
+    func testQueuedReceiptFailsClosedWhenDisplayScaleChangesWhileBlockedOnSynthesisQueue() {
+        let (handler, synth, stateProvider, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        let receipt = makeReceiptDict(
+            geometryRevision: 5,
+            displayUuid: "DISP-PRIMARY",
+            spaceId: 42,
+            sourceRectPt: ["x": 0.0, "y": 0.0, "width": 1440.0, "height": 900.0],
+            imagePx: ["width": 2880.0, "height": 1800.0],
+            scale: 2.0
+        )
+
+        let blockerEntered = expectation(description: "blocker running on synthesis queue")
+        let releaseBlocker = DispatchSemaphore(value: 0)
+        synth.queue.async {
+            blockerEntered.fulfill()
+            releaseBlocker.wait()
+        }
+        wait(for: [blockerEntered], timeout: 2.0)
+
+        let passedPreDispatch = expectation(description: "RPC passed pre-dispatch freshness check")
+        stateProvider.onGetState = { callCount in
+            if callCount == 2 {
+                passedPreDispatch.fulfill()
+            }
+        }
+
+        let rpcDone = expectation(description: "queued RPC completed")
+        var captured: Response?
+        let request = Request(
+            id: "queued-scale-stale",
+            method: "input.mouse.click",
+            params: [
+                "imageX": AnyCodable(200),
+                "imageY": AnyCodable(200),
+                "receipt": AnyCodable(receipt)
+            ]
+        )
+        handler.handle(request: request) { response in
+            captured = response
+            rpcDone.fulfill()
+        }
+
+        wait(for: [passedPreDispatch], timeout: 2.0)
+        // Simulate a backingScaleFactor change while queued behind another op and BEFORE
+        // GridReconciler's 300ms delay bumps geometryRevision.
+        var rescaled = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        rescaled.backingScaleFactor = 1.0
+        stateProvider.setState(makeState(displays: [rescaled]))
+        releaseBlocker.signal()
+
+        wait(for: [rpcDone], timeout: 2.0)
+        XCTAssertEqual(captured?.error?.code, -32003, "queued RPC must fail closed at execution boundary on display scale change")
+        XCTAssertTrue(synth.actions.isEmpty, "stale queued RPC must synthesize ZERO input")
+    }
+
+    func testStateManagerDisplayApplyImmediatelyBumpsGeometryRevision() async {
+        let previousState = await StateManager.shared.getState()
+        let notifier = GridGeometryNotifier()
+        notifier.notifyGeometryChanged(reason: "test.init")
+        let initialRev = notifier.currentRevision
+
+        await StateManager.shared.setGeometryNotifier(notifier)
+        await StateManager.shared._test_setState(
+            makeState(displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)])
+        )
+
+        // Simulate display resolution growth (which would still contain old sourceRectPt)
+        // during StateManager's display reconfiguration refresh: revision must bump immediately
+        // without waiting for GridReconciler's 300ms debounce.
+        var grown = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)
+        grown.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        await StateManager.shared._test_applyDisplays([grown])
+        let revAfterGrow = notifier.currentRevision
+        let snapAfterGrow = StateManager.shared.currentFreshnessSnapshot()
+
+        // Simulate scale-only change (same frame, 2.0 -> 1.0): revision must also bump immediately.
+        var rescaled = grown
+        rescaled.backingScaleFactor = 1.0
+        await StateManager.shared._test_applyDisplays([rescaled])
+        let revAfterScale = notifier.currentRevision
+        let snapAfterScale = StateManager.shared.currentFreshnessSnapshot()
+
+        // Restore shared singleton state synchronously before asserting/returning.
+        await StateManager.shared.setGeometryNotifier(nil)
+        await StateManager.shared._test_setState(previousState)
+
+        XCTAssertGreaterThan(revAfterGrow, initialRev, "display bounds change must immediately bump geometryRevision")
+        XCTAssertEqual(snapAfterGrow.displays["DISP-PRIMARY"]?.frame, CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        XCTAssertGreaterThan(revAfterScale, revAfterGrow, "display scale change must immediately bump geometryRevision")
+        XCTAssertEqual(snapAfterScale.displays["DISP-PRIMARY"]?.backingScaleFactor, 1.0)
+    }
+
+    func testProductionScrollCGEventCarriesValidatedTargetLocation() throws {
+        let capturedLock = NSLock()
+        var postedEvents: [(CGEventType, CGPoint, Int64, Int64)] = []
+
+        let prodSynth = InputSynthesizer(
+            eventPoster: { ev, _ in
+                capturedLock.withLock {
+                    postedEvents.append((
+                        ev.type,
+                        ev.location,
+                        ev.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
+                        ev.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+                    ))
+                }
+            },
+            sleepFn: { _ in }
+        )
+
+        // 1. Direct production scroll event builder sets event.location == validatedTarget.
+        let primaryTarget = CGPoint(x: 345.5, y: 678.25)
+        let directEvent = try prodSynth.makeScrollEvent(at: primaryTarget, dx: 4, dy: -12, flags: [.maskCommand])
+        XCTAssertEqual(directEvent.type, .scrollWheel)
+        XCTAssertEqual(directEvent.location.x, primaryTarget.x, accuracy: 0.001)
+        XCTAssertEqual(directEvent.location.y, primaryTarget.y, accuracy: 0.001)
+        XCTAssertTrue(directEvent.flags.contains(.maskCommand))
+
+        // 2. End-to-end receipt-bearing input.mouse.scroll through MessageHandler -> production InputSynthesizer
+        // on a negative-origin secondary display verifies the posted scroll CGEvent pins event.location
+        // to the translated validated target (immune to cursor drift during move-to-scroll settle).
+        let handler = MessageHandler()
+        let stateProvider = FakeReceiptStateProvider(state: makeState(displays: [
+            makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42),
+            makeNegativeSecondaryDisplay(uuid: "DISP-LEFT", spaceID: 77)
+        ]))
+        let notifier = GridGeometryNotifier()
+        notifier.notifyGeometryChanged(reason: "test.scroll")
+        handler.inputSynthesizer = prodSynth
+        handler.inputStateProvider = stateProvider
+        handler.geometryNotifier = notifier
+        handler.finalizeRegistration()
+
+        let receipt = makeReceiptDict(
+            geometryRevision: 1,
+            displayUuid: "DISP-LEFT",
+            spaceId: 77,
+            sourceRectPt: ["x": -1920.0, "y": -200.0, "width": 1920.0, "height": 1080.0],
+            imagePx: ["width": 3840.0, "height": 2160.0],
+            scale: 2.0
+        )
+
+        let resp = dispatchRPC(handler, method: "input.mouse.scroll", params: [
+            "imageX": 300,   // -> global x = -1770.0
+            "imageY": 400,   // -> global y = 0.0
+            "dx": 3,
+            "dy": -15,
+            "receipt": receipt
+        ])
+        XCTAssertNil(resp.error, "valid receipt scroll must succeed: \(String(describing: resp.error))")
+
+        let validatedTarget = CGPoint(x: -1770.0, y: 0.0)
+        let scrollEvents = capturedLock.withLock { postedEvents.filter { $0.0 == .scrollWheel } }
+        XCTAssertEqual(scrollEvents.count, 1, "expected exactly one production scroll CGEvent")
+        if let scroll = scrollEvents.first {
+            XCTAssertEqual(scroll.1.x, validatedTarget.x, accuracy: 0.001, "scroll CGEvent.location.x must equal validatedTarget.x")
+            XCTAssertEqual(scroll.1.y, validatedTarget.y, accuracy: 0.001, "scroll CGEvent.location.y must equal validatedTarget.y")
+            XCTAssertEqual(scroll.2, -15)
+            XCTAssertEqual(scroll.3, 3)
+        }
     }
 
     // MARK: - 4. Malformed / Non-Finite Receipt & Out-of-Bounds Coordinates (-32602)
@@ -883,6 +1106,87 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
         }
 
         XCTAssertTrue(synth.actions.isEmpty, "null receipt must synthesize ZERO input")
+    }
+
+    func testExplicitNullOrNonArrayRedactionsFailClosedWith32602() throws {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+
+        // 1. Omitted `redactions` key defaults to [] and succeeds.
+        var omittedReceipt = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        omittedReceipt.removeValue(forKey: "redactions")
+        let okResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 100,
+            "y": 100,
+            "receipt": omittedReceipt
+        ])
+        XCTAssertNil(okResp.error, "receipt with omitted redactions key must default to [] and succeed")
+        XCTAssertEqual(synth.actions.count, 1)
+
+        // 2. Explicit NSNull / Optional.none / non-array values MUST fail closed with -32602.
+        let invalidRedactionsValues: [(String, Any)] = [
+            ("NSNull", NSNull()),
+            ("Optional.none", Optional<Any>.none as Any),
+            ("string", "none"),
+            ("object", ["rectPt": ["x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0]]),
+            ("number", 123),
+            ("bool", false)
+        ]
+
+        for (label, badVal) in invalidRedactionsValues {
+            var badReceipt = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+            badReceipt["redactions"] = badVal
+            let resp = dispatchRPC(handler, method: "input.mouse.click", params: [
+                "x": 100,
+                "y": 100,
+                "receipt": badReceipt
+            ])
+            XCTAssertEqual(resp.error?.code, -32602, "redactions=\(label) must fail closed with -32602")
+        }
+
+        // 3. Real JSON wire payloads with `"redactions": null` and non-array `"redactions": {}`.
+        for (label, redactionsLiteral) in [("null", "null"), ("object", "{}"), ("string", "\"none\"")] {
+            let wireJSON = """
+            {
+              "type": "request",
+              "request": {
+                "id": "bad-redactions-\(label)",
+                "method": "input.mouse.click",
+                "params": {
+                  "x": 100,
+                  "y": 100,
+                  "receipt": {
+                    "receiptId": "rcpt-bad-redactions",
+                    "geometryRevision": 5,
+                    "displayUuid": "DISP-PRIMARY",
+                    "spaceId": 42,
+                    "sourceRectPt": {"x": 0, "y": 0, "width": 1440, "height": 900},
+                    "imagePx": {"width": 2880, "height": 1800},
+                    "scale": 2.0,
+                    "redactions": \(redactionsLiteral)
+                  }
+                }
+              }
+            }
+            """
+            let decoded = try decodeMessage(Data(wireJSON.utf8))
+            guard let req = decoded.request else {
+                XCTFail("expected decoded request for redactions=\(label)")
+                return
+            }
+            let exp = expectation(description: "wire redactions \(label)")
+            var response: Response?
+            handler.handle(request: req) { resp in
+                response = resp
+                exp.fulfill()
+            }
+            wait(for: [exp], timeout: 2.0)
+            XCTAssertEqual(response?.error?.code, -32602, "JSON wire redactions=\(label) must fail closed with -32602")
+        }
+
+        XCTAssertEqual(synth.actions.count, 1, "rejected redactions payloads must synthesize ZERO additional input")
     }
 
     func testOutOfBoundsAndNonFiniteImageCoordinatesFailClosedWith32602() {
@@ -1185,5 +1489,44 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
         XCTAssertNil(dispatchRPC(handler, method: "input.key.press", params: ["key": "enter"]).error)
 
         XCTAssertEqual(synth.actions.count, 6)
+    }
+
+    func testLegacyReceiptFreePartialCoordinatesResolveToCursorFallback() {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        synth.currentPosition = CGPoint(x: 321, y: 456)
+
+        // Receipt-free click with only x supplied -> falls back to current cursor (point == nil).
+        let clickXOnly = dispatchRPC(handler, method: "input.mouse.click", params: ["x": 100])
+        XCTAssertNil(clickXOnly.error, "legacy receipt-free click with only x must fall back to cursor")
+        XCTAssertEqual(synth.actions.last, .click(nil, .left, 1))
+
+        // Receipt-free scroll with only x supplied -> falls back to current cursor (point == nil).
+        let scrollXOnly = dispatchRPC(handler, method: "input.mouse.scroll", params: ["x": 100, "dy": -5])
+        XCTAssertNil(scrollXOnly.error, "legacy receipt-free scroll with only x must fall back to cursor")
+        XCTAssertEqual(synth.actions.last, .scroll(nil, 0, -5))
+
+        // Receipt-free scroll with only y supplied -> falls back to current cursor (point == nil).
+        let scrollYOnly = dispatchRPC(handler, method: "input.mouse.scroll", params: ["y": 200, "dy": 4])
+        XCTAssertNil(scrollYOnly.error, "legacy receipt-free scroll with only y must fall back to cursor")
+        XCTAssertEqual(synth.actions.last, .scroll(nil, 0, 4))
+
+        // Receipt-bearing click and scroll with only x supplied MUST still fail closed with -32602.
+        let receipt = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        let guardedClickXOnly = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 100,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(guardedClickXOnly.error?.code, -32602, "receipt-bearing click with partial coordinates must still fail closed")
+
+        let guardedScrollXOnly = dispatchRPC(handler, method: "input.mouse.scroll", params: [
+            "x": 100,
+            "dy": -5,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(guardedScrollXOnly.error?.code, -32602, "receipt-bearing scroll with partial coordinates must still fail closed")
+        XCTAssertEqual(synth.actions.count, 3, "rejected receipt-bearing partial coordinate calls must synthesize ZERO input")
     }
 }

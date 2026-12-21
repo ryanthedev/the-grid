@@ -392,6 +392,7 @@ extension MessageHandler {
                 // Uses a synchronous thread-safe freshness snapshot/provider so the synthesis
                 // queue never deadlocks and catches any geometry revision or activeSpaceID
                 // change that occurred while queued behind an earlier input op.
+                var activeDisplayFrames = frames
                 if let receipt {
                     let liveRevision = liveGeometryNotifier?.currentRevision
                     let liveSnapshot: ObserveFreshnessSnapshot?
@@ -413,6 +414,7 @@ extension MessageHandler {
                             currentGeometryRevision: liveRevision,
                             snapshot: liveSnapshot
                         )
+                        activeDisplayFrames = liveSnapshot.displayFrames
                     } catch let err as ObserveReceiptError {
                         JSONLogger.shared.log("input.receipt.reject", msg: err.description, data: [
                             "method": request.method,
@@ -427,7 +429,7 @@ extension MessageHandler {
                         return
                     }
                 }
-                synthesizer.displayFrames = frames
+                synthesizer.displayFrames = activeDisplayFrames
                 do {
                     let result = try work(synthesizer, guarded)
                     JSONLogger.shared.log("input.ok", data: ["method": request.method, "id": request.id])

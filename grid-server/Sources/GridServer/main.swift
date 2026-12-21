@@ -186,6 +186,7 @@ struct GridServerCommand: ParsableCommand {
 
             // Initialize GridReconciler (wired after StateManager starts)
             let gridReconciler = GridReconciler()
+            let geometryNotifier = GridGeometryNotifier(eventBroadcaster: eventBroadcaster)
 
             // Initialize StateManager (async) and connect border events + reconciler
             Task {
@@ -195,6 +196,7 @@ struct GridServerCommand: ParsableCommand {
                 // command can mutate in-memory state.
                 await gridState.load()
 
+                await StateManager.shared.setGeometryNotifier(geometryNotifier)
                 await StateManager.shared.start(gridConfig: gridConfig)
                 await StateManager.shared.setBorderEvents(borderEvents)
                 jlog("state.init")
@@ -252,8 +254,6 @@ struct GridServerCommand: ParsableCommand {
                 stateManager: StateManager.shared,
                 gridReconciler: gridReconciler
             )
-
-            let geometryNotifier = GridGeometryNotifier(eventBroadcaster: eventBroadcaster)
 
             let commandRouter = GridCommandRouter(
                 gridFocus: gridFocus,

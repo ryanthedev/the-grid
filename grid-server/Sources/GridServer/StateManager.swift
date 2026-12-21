@@ -120,6 +120,15 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
     // Border event handler
     private var borderEvents: BorderEvents?
 
+    // Geometry revision notifier (optional, wired in main.swift) so display bounds
+    // or backingScaleFactor changes invalidate receipts immediately instead of
+    // waiting for GridReconciler's 300ms debounced reapply.
+    private var geometryNotifier: GridGeometryNotifier?
+
+    func setGeometryNotifier(_ notifier: GridGeometryNotifier?) {
+        self.geometryNotifier = notifier
+    }
+
     // Window blacklist (runtime Set for O(1) lookup)
     private var windowBlacklist: Set<String> = []
 
@@ -257,6 +266,43 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
     // triggering real AX/SkyLight queries.
     func _test_setState(_ s: WindowManagerState) {
         state = s
+    }
+
+    // _test_applyDisplays: drive the display-refresh transition path deterministically
+    // in unit tests without calling real SkyLight APIs.
+    func _test_applyDisplays(_ displays: [DisplayState]) {
+        applyDisplays(displays)
+    }
+
+    /// Returns true if any display was added/removed or changed its frame,
+    /// visibleFrame, or backingScaleFactor.
+    static func hasDisplayGeometryOrScaleChanged(
+        oldDisplays: [DisplayState],
+        newDisplays: [DisplayState]
+    ) -> Bool {
+        let oldByUUID = Dictionary(oldDisplays.map { ($0.uuid, $0) }, uniquingKeysWith: { _, last in last })
+        let newByUUID = Dictionary(newDisplays.map { ($0.uuid, $0) }, uniquingKeysWith: { _, last in last })
+        if oldByUUID.count != newByUUID.count {
+            return true
+        }
+        for (uuid, newDisplay) in newByUUID {
+            guard let oldDisplay = oldByUUID[uuid] else { return true }
+            if oldDisplay.frame != newDisplay.frame
+                || oldDisplay.visibleFrame != newDisplay.visibleFrame
+                || oldDisplay.backingScaleFactor != newDisplay.backingScaleFactor {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func applyDisplays(_ displays: [DisplayState]) {
+        let oldDisplays = state.displays
+        state.displays = displays
+        if !oldDisplays.isEmpty,
+           Self.hasDisplayGeometryOrScaleChanged(oldDisplays: oldDisplays, newDisplays: displays) {
+            geometryNotifier?.notifyGeometryChanged(reason: "display.reconfigured")
+        }
     }
 
     // FIX 2 / DW-D4 test seams: drive the actor-isolated removal tombstone +
@@ -656,7 +702,7 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
             displays.append(display)
         }
 
-        state.displays = displays
+        applyDisplays(displays)
         jlog("dsp.refresh", data: ["count": displays.count])
     }
 

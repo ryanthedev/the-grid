@@ -142,6 +142,16 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
     let queue = DispatchQueue(label: "com.thegrid.input", qos: .userInteractive)
 
     private let source = CGEventSource(stateID: .hidSystemState)
+    private let eventPoster: ((CGEvent, pid_t?) -> Void)?
+    private let sleepFn: ((TimeInterval) -> Void)?
+
+    init(
+        eventPoster: ((CGEvent, pid_t?) -> Void)? = nil,
+        sleepFn: ((TimeInterval) -> Void)? = nil
+    ) {
+        self.eventPoster = eventPoster
+        self.sleepFn = sleepFn
+    }
 
     /// Stamped into every synthesized event's eventSourceUserData ("GRID") so
     /// an event tap can tell agent input from the user's.
@@ -205,16 +215,38 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
         sleep(settle)
     }
 
+    /// Build a scroll wheel CGEvent, explicitly setting `event.location = targetPoint`
+    /// whenever a target point is supplied so cursor drift during the move-to-scroll
+    /// settle interval cannot redirect the scroll event into a redacted region.
+    func makeScrollEvent(
+        at targetPoint: CGPoint?,
+        dx: Int,
+        dy: Int,
+        flags: CGEventFlags = []
+    ) throws -> CGEvent {
+        guard let ev = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: Int32(clamping: dy),
+            wheel2: Int32(clamping: dx),
+            wheel3: 0
+        ) else {
+            throw InputError.eventFailed("scroll")
+        }
+        if let targetPoint {
+            ev.location = targetPoint
+        }
+        ev.flags = flags
+        return ev
+    }
+
     /// Positive dy scrolls content up (wheel toward the user is negative),
     /// matching the sign CGEvent uses.
     func scroll(at point: CGPoint?, dx: Int, dy: Int, flags: CGEventFlags = []) throws -> CGPoint {
         let target = point ?? position()
         try move(to: target)
-        guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                               wheel1: Int32(clamping: dy), wheel2: Int32(clamping: dx), wheel3: 0) else {
-            throw InputError.eventFailed("scroll")
-        }
-        ev.flags = flags
+        let ev = try makeScrollEvent(at: target, dx: dx, dy: dy, flags: flags)
         send(ev)
         sleep(settle)
         return target
@@ -313,7 +345,9 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
         Self._lastSendAt = Date()
         Self.lastSendLock.unlock()
         ev.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
-        if let pid {
+        if let eventPoster {
+            eventPoster(ev, pid)
+        } else if let pid {
             ev.postToPid(pid)
         } else {
             ev.post(tap: .cghidEventTap)
@@ -321,6 +355,10 @@ final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
     }
 
     private func sleep(_ s: TimeInterval) {
-        Thread.sleep(forTimeInterval: s)
+        if let sleepFn {
+            sleepFn(s)
+        } else {
+            Thread.sleep(forTimeInterval: s)
+        }
     }
 }
