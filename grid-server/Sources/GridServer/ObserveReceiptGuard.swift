@@ -333,12 +333,15 @@ enum ObserveReceiptGuard {
         receipt: ObserveReceipt?,
         required: Bool
     ) throws -> CGPoint? {
-        let hasGlobalX = hasNonNullParam(params, xKey)
-        let hasGlobalY = hasNonNullParam(params, yKey)
+        // When a receipt is present, explicitly supplied null values (NSNull / nil)
+        // for any coordinate key must NEVER be treated as omitted (no cursor fallback).
+        // Image-space coordinate keys are always strict regardless of receipt presence.
+        let hasGlobalX = (receipt != nil) ? hasParamKey(params, xKey) : hasNonNullParam(params, xKey)
+        let hasGlobalY = (receipt != nil) ? hasParamKey(params, yKey) : hasNonNullParam(params, yKey)
         let hasAnyGlobal = hasGlobalX || hasGlobalY
 
-        let hasImageX = hasNonNullParam(params, imageXKey)
-        let hasImageY = hasNonNullParam(params, imageYKey)
+        let hasImageX = hasParamKey(params, imageXKey)
+        let hasImageY = hasParamKey(params, imageYKey)
         let hasAnyImage = hasImageX || hasImageY
 
         if hasAnyGlobal && hasAnyImage {
@@ -759,16 +762,11 @@ enum ObserveReceiptGuard {
 
     // MARK: - Private Helpers
 
-    static func resolveActiveSpaceID(for display: DisplayState, in state: WindowManagerState) -> UInt64? {
-        if display.currentSpaceID != 0 {
-            return display.currentSpaceID
-        }
-        for space in state.spaces.values {
-            if space.displayUUID == display.uuid && space.isActive && space.id != 0 {
-                return space.id
-            }
-        }
-        return nil
+    /// Resolve the live active space ID for a display.
+    /// Fails closed (returns `nil`) when `display.currentSpaceID == 0` (e.g. during a
+    /// macOS Space transition) rather than falling back to cached `SpaceState.isActive`.
+    static func resolveActiveSpaceID(for display: DisplayState, in _: WindowManagerState) -> UInt64? {
+        display.currentSpaceID != 0 ? display.currentSpaceID : nil
     }
 
     private static func parseValidRect(_ raw: Any, fieldName: String) throws -> CGRect {
@@ -925,6 +923,10 @@ enum ObserveReceiptGuard {
         return resolved
     }
 
+    private static func hasParamKey(_ params: [String: AnyCodable]?, _ key: String) -> Bool {
+        params?[key] != nil
+    }
+
     private static func hasNonNullParam(_ params: [String: AnyCodable]?, _ key: String) -> Bool {
         guard let wrapped = params?[key] else { return false }
         return !isNullValue(unwrap(wrapped))
@@ -933,6 +935,7 @@ enum ObserveReceiptGuard {
     private static func extractFiniteParamDouble(_ params: [String: AnyCodable]?, _ key: String) -> Double? {
         guard let wrapped = params?[key] else { return nil }
         let v = unwrap(wrapped)
+        if isNullValue(v) { return nil }
         if let d = extractFiniteDouble(v) {
             return d
         }

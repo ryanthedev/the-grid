@@ -2364,4 +2364,225 @@ final class SocketAuthAndReceiptGuardTests: XCTestCase {
         XCTAssertEqual(publishesAfterDisplayChange, baselinePublishes + 1, "display visibleFrame change must publish exactly once")
         XCTAssertEqual(revAfterDisplayChange, baselineRev + 1, "display visibleFrame change must bump geometryRevision once")
     }
+
+    // MARK: - 8. Zero currentSpaceID Space-Transition Fail-Closed & Explicit Null Coordinates
+
+    func testZeroCurrentSpaceIdFailsClosedDespiteCachedActiveSpace() async {
+        // Display is mid-Space-transition (currentSpaceID == 0), while cached SpaceState
+        // for that display still has isActive == true for space 42.
+        let transitioningDisplay = makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 0)
+        var cachedSpace = SpaceState(id: 42, uuid: "SPACE-UUID-42", type: "user", displayUUID: "DISP-PRIMARY")
+        cachedSpace.isActive = true
+
+        var state = makeState(displays: [transitioningDisplay])
+        state.spaces["42"] = cachedSpace
+
+        // Direct guard & freshness snapshot checks must return nil (never fall back to cached space.isActive).
+        XCTAssertNil(
+            ObserveReceiptGuard.resolveActiveSpaceID(for: transitioningDisplay, in: state),
+            "resolveActiveSpaceID must return nil when display.currentSpaceID == 0"
+        )
+        let snapshot = ObserveFreshnessSnapshot(state: state)
+        XCTAssertNil(
+            snapshot.displays["DISP-PRIMARY"]?.activeSpaceID,
+            "ObserveFreshnessSnapshot must record activeSpaceID == nil when display.currentSpaceID == 0"
+        )
+
+        // End-to-end receipt-backed input RPCs must fail closed with -32003 and synthesize ZERO input.
+        let (handler, synth, stateProvider, _) = makeConfiguredHandler(
+            displays: [transitioningDisplay],
+            revision: 5
+        )
+        stateProvider.setState(state)
+
+        let receipt = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        let clickResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 200,
+            "y": 200,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(clickResp.error?.code, -32003, "click during currentSpaceID==0 transition must fail closed with -32003")
+
+        let moveResp = dispatchRPC(handler, method: "input.mouse.move", params: [
+            "x": 200,
+            "y": 200,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(moveResp.error?.code, -32003, "move during currentSpaceID==0 transition must fail closed with -32003")
+
+        let scrollResp = dispatchRPC(handler, method: "input.mouse.scroll", params: [
+            "x": 200,
+            "y": 200,
+            "dy": -5,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(scrollResp.error?.code, -32003, "scroll during currentSpaceID==0 transition must fail closed with -32003")
+
+        let typeResp = dispatchRPC(handler, method: "input.key.type", params: [
+            "text": "hello",
+            "receipt": receipt
+        ])
+        XCTAssertEqual(typeResp.error?.code, -32003, "key.type during currentSpaceID==0 transition must fail closed with -32003")
+        XCTAssertTrue(synth.actions.isEmpty, "currentSpaceID==0 space transition must synthesize ZERO input")
+
+        // StateManager synchronous freshness snapshot must also transition activeSpaceID to nil
+        // and bump geometryRevision when currentSpaceID drops to 0 despite cached space.isActive == true.
+        let previousState = await StateManager.shared.getState()
+        let notifier = GridGeometryNotifier()
+        notifier.notifyGeometryChanged(reason: "test.init")
+        await StateManager.shared.setGeometryNotifier(notifier)
+
+        var activeState = makeState(displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)])
+        activeState.spaces["42"] = cachedSpace
+        await StateManager.shared._test_setState(activeState)
+        let revBefore = notifier.currentRevision
+
+        await StateManager.shared._test_applyDisplays([transitioningDisplay])
+        let transitionSnap = StateManager.shared.currentFreshnessSnapshot()
+        let revAfter = notifier.currentRevision
+
+        // Restore shared singleton synchronously before assertions.
+        await StateManager.shared.setGeometryNotifier(nil)
+        await StateManager.shared._test_setState(previousState)
+
+        XCTAssertNil(
+            transitionSnap.displays["DISP-PRIMARY"]?.activeSpaceID,
+            "StateManager freshness snapshot must report nil activeSpaceID when display.currentSpaceID == 0"
+        )
+        XCTAssertEqual(
+            revAfter,
+            revBefore + 1,
+            "transitioning display.currentSpaceID from 42 to 0 must invalidate geometryRevision"
+        )
+    }
+
+    func testExplicitNullCoordinateParamsFailClosedWith32602() throws {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        // Put cursor inside sourceRectPt so accidental cursor fallback would succeed instead of failing.
+        synth.currentPosition = CGPoint(x: 200, y: 200)
+
+        let receipt = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+
+        let rejectedCases: [(String, String, [String: Any])] = [
+            // Receipt-backed click with explicit null image/global coordinates
+            ("click imageX=null imageY=null", "input.mouse.click", [
+                "imageX": NSNull(), "imageY": NSNull(), "receipt": receipt
+            ]),
+            ("click x=null y=null", "input.mouse.click", [
+                "x": NSNull(), "y": NSNull(), "receipt": receipt
+            ]),
+            ("click imageX=null only", "input.mouse.click", [
+                "imageX": NSNull(), "receipt": receipt
+            ]),
+            ("click x=null only", "input.mouse.click", [
+                "x": NSNull(), "receipt": receipt
+            ]),
+            ("click x=100 y=null", "input.mouse.click", [
+                "x": 100, "y": NSNull(), "receipt": receipt
+            ]),
+            ("click x=100 y=100 imageX=null", "input.mouse.click", [
+                "x": 100, "y": 100, "imageX": NSNull(), "receipt": receipt
+            ]),
+            ("click Optional.none imageX/imageY", "input.mouse.click", [
+                "imageX": Optional<Any>.none as Any, "imageY": Optional<Any>.none as Any, "receipt": receipt
+            ]),
+            // Receipt-backed scroll with explicit null image/global coordinates
+            ("scroll imageX=null imageY=null", "input.mouse.scroll", [
+                "imageX": NSNull(), "imageY": NSNull(), "dy": -5, "receipt": receipt
+            ]),
+            ("scroll x=null y=null", "input.mouse.scroll", [
+                "x": NSNull(), "y": NSNull(), "dy": -5, "receipt": receipt
+            ]),
+            ("scroll x=100 y=null", "input.mouse.scroll", [
+                "x": 100, "y": NSNull(), "dy": -5, "receipt": receipt
+            ]),
+            // Receipt-backed move & drag with explicit null coordinates
+            ("move imageX=null imageY=null", "input.mouse.move", [
+                "imageX": NSNull(), "imageY": NSNull(), "receipt": receipt
+            ]),
+            ("move x=null y=null", "input.mouse.move", [
+                "x": NSNull(), "y": NSNull(), "receipt": receipt
+            ]),
+            ("drag fromImageX/Y=null", "input.mouse.drag", [
+                "fromImageX": NSNull(), "fromImageY": NSNull(),
+                "toImageX": 200, "toImageY": 200,
+                "receipt": receipt
+            ]),
+            ("drag fromX/Y=null", "input.mouse.drag", [
+                "fromX": NSNull(), "fromY": NSNull(),
+                "toX": 200, "toY": 200,
+                "receipt": receipt
+            ]),
+            // Receipt-free image* keys with explicit null must also fail closed
+            ("receipt-free click imageX=null imageY=null", "input.mouse.click", [
+                "imageX": NSNull(), "imageY": NSNull()
+            ]),
+            ("receipt-free scroll imageX=null", "input.mouse.scroll", [
+                "imageX": NSNull(), "dy": -5
+            ])
+        ]
+
+        for (label, method, params) in rejectedCases {
+            let resp = dispatchRPC(handler, method: method, params: params)
+            XCTAssertEqual(resp.error?.code, -32602, "case '\(label)' must fail closed with -32602")
+        }
+
+        // Real JSON wire payloads with explicit JSON `null` on receipt-backed click and scroll.
+        let wireCases: [(String, String, String)] = [
+            ("wire click imageX/imageY null", "input.mouse.click", "\"imageX\": null, \"imageY\": null,"),
+            ("wire click x/y null", "input.mouse.click", "\"x\": null, \"y\": null,"),
+            ("wire scroll imageX/imageY null", "input.mouse.scroll", "\"imageX\": null, \"imageY\": null, \"dy\": -5,"),
+            ("wire scroll x/y null", "input.mouse.scroll", "\"x\": null, \"y\": null, \"dy\": -5,")
+        ]
+        for (label, method, coordFields) in wireCases {
+            let wireJSON = """
+            {
+              "type": "request",
+              "request": {
+                "id": "null-coord-\(UUID().uuidString.prefix(6))",
+                "method": "\(method)",
+                "params": {
+                  \(coordFields)
+                  "receipt": {
+                    "receiptId": "rcpt-null-coord",
+                    "geometryRevision": 5,
+                    "displayUuid": "DISP-PRIMARY",
+                    "spaceId": 42,
+                    "sourceRectPt": {"x": 0, "y": 0, "width": 1440, "height": 900},
+                    "imagePx": {"width": 2880, "height": 1800},
+                    "scale": 2.0,
+                    "redactions": [],
+                    "ptsNs": 123456789000
+                  }
+                }
+              }
+            }
+            """
+            let decoded = try decodeMessage(Data(wireJSON.utf8))
+            guard let req = decoded.request else {
+                XCTFail("expected decoded request for \(label)")
+                return
+            }
+            let exp = expectation(description: label)
+            var response: Response?
+            handler.handle(request: req) { resp in
+                response = resp
+                exp.fulfill()
+            }
+            wait(for: [exp], timeout: 2.0)
+            XCTAssertEqual(response?.error?.code, -32602, "\(label) must fail closed with -32602")
+        }
+
+        XCTAssertTrue(synth.actions.isEmpty, "explicit null coordinate params must synthesize ZERO input")
+
+        // Control: omitting all coordinate keys on receipt-backed click still pins and clicks at cursor.
+        let omittedResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "receipt": receipt
+        ])
+        XCTAssertNil(omittedResp.error, "omitted coordinates on receipt-backed click must pin current cursor")
+        XCTAssertEqual(synth.actions, [.click(CGPoint(x: 200, y: 200), .left, 1)])
+    }
 }
