@@ -20,9 +20,30 @@ class MessageHandler {
     private let handlersQueue = DispatchQueue(label: "com.thegrid.msg.handlers")
     private var handlers: [String: RequestHandler] = [:]
     private var ready = false
+    private var _geometryNotifier: GridGeometryNotifier?
+    private var _inputStateProvider: any StateProvider = StateManager.shared
+    private var _inputSynthesizer: any InputSynthesizing = InputSynthesizer.shared
 
     /// Simple border manager for handling simplified border system
     weak var simpleBorderManager: SimpleBorderManager?
+
+    /// Authoritative geometry revision source used by `grid.geometry.snapshot` and `ObserveReceiptGuard`.
+    var geometryNotifier: GridGeometryNotifier? {
+        get { handlersQueue.sync { _geometryNotifier } }
+        set { handlersQueue.sync { _geometryNotifier = newValue } }
+    }
+
+    /// State provider used by `input.*` RPC handlers (injectable for tests).
+    var inputStateProvider: any StateProvider {
+        get { handlersQueue.sync { _inputStateProvider } }
+        set { handlersQueue.sync { _inputStateProvider = newValue } }
+    }
+
+    /// Input synthesizer backend used by `input.*` RPC handlers (injectable for tests).
+    var inputSynthesizer: any InputSynthesizing {
+        get { handlersQueue.sync { _inputSynthesizer } }
+        set { handlersQueue.sync { _inputSynthesizer = newValue } }
+    }
 
     init(logger: Logger? = nil) {
         registerBuiltInHandlers()
@@ -1171,6 +1192,9 @@ completion(Response(id: request.id, result: AnyCodable(["success": true])))
         stateManager: StateManager,
         geometryNotifier: GridGeometryNotifier? = nil
     ) {
+        self.geometryNotifier = geometryNotifier
+        self.inputStateProvider = stateManager
+
         // Helper: dispatch a command string through the serial CommandExecutor and respond.
         // All command ingress funnels through executor.submit so one command body runs
         // end-to-end at a time (Phase 1 serialization seam) instead of a Task-per-request.

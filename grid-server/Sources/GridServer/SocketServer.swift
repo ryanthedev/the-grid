@@ -1,8 +1,16 @@
 import Foundation
 import Logging
 
+/// Result of querying OS peer credentials on an accepted Unix domain socket.
+enum PeerCredentialLookup: Equatable, Sendable {
+    case resolved(uid: uid_t, gid: gid_t, pid: pid_t)
+    case getpeereidFailed(errno: Int32, pid: pid_t?)
+}
+
 /// Unix domain socket server that handles multiple client connections
 class SocketServer {
+    typealias PeerAuthenticator = (Int32) -> PeerCredentialLookup
+
     /// Default maximum buffered bytes per client before closing on overflow (16 MB).
     static let defaultMaxClientBufferBytes = 16 * 1024 * 1024
     /// Default SO_SNDTIMEO on accepted client sockets so a stalled reader cannot
@@ -23,6 +31,7 @@ class SocketServer {
     private let socketPath: String
     private let maxClientBufferBytes: Int
     private let sendTimeout: TimeInterval
+    private let peerAuthenticator: PeerAuthenticator
 
     private let stateLock = NSLock()
     private var serverSocket: Int32?
@@ -44,11 +53,27 @@ class SocketServer {
         socketPath: String,
         logger: Logger? = nil,
         maxClientBufferBytes: Int = SocketServer.defaultMaxClientBufferBytes,
-        sendTimeout: TimeInterval = SocketServer.defaultSendTimeout
+        sendTimeout: TimeInterval = SocketServer.defaultSendTimeout,
+        peerAuthenticator: @escaping PeerAuthenticator = SocketServer.defaultPeerAuthenticator
     ) {
         self.socketPath = socketPath
         self.maxClientBufferBytes = maxClientBufferBytes
         self.sendTimeout = sendTimeout
+        self.peerAuthenticator = peerAuthenticator
+    }
+
+    /// Default OS peer credential lookup using getpeereid + LOCAL_PEERPID.
+    static func defaultPeerAuthenticator(_ fd: Int32) -> PeerCredentialLookup {
+        var peerPid: pid_t = 0
+        var peerLen = socklen_t(MemoryLayout<pid_t>.size)
+        let pidOk = getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peerPid, &peerLen) == 0
+
+        var peerUid: uid_t = 0
+        var peerGid: gid_t = 0
+        guard getpeereid(fd, &peerUid, &peerGid) == 0 else {
+            return .getpeereidFailed(errno: errno, pid: pidOk ? peerPid : nil)
+        }
+        return .resolved(uid: peerUid, gid: peerGid, pid: pidOk ? peerPid : 0)
     }
 
     /// Start the socket server
@@ -97,10 +122,20 @@ class SocketServer {
             throw SocketError.bindFailed(err)
         }
 
+        // Restrict socket file permissions to owner read/write only (0600) before listen().
+        // Fail closed if chmod fails so the socket is never exposed with looser permissions.
+        guard chmod(socketPath, mode_t(0o600)) == 0 else {
+            let err = errno
+            close(sock)
+            cleanupSocket()
+            throw SocketError.chmodFailed(err)
+        }
+
         // Listen (backlog=128 to handle parallel client connections)
         guard listen(sock, 128) >= 0 else {
             let err = errno
             close(sock)
+            cleanupSocket()
             throw SocketError.listenFailed(err)
         }
 
@@ -210,13 +245,50 @@ class SocketServer {
                 continue
             }
 
-            // Whoever connects can drive the desktop with this process's Accessibility grant, and
-            // nothing authenticates them. At least make every driver attributable.
-            var peerPid: pid_t = 0
-            var peerLen = socklen_t(MemoryLayout<pid_t>.size)
-            if getsockopt(clientSocket, SOL_LOCAL, LOCAL_PEERPID, &peerPid, &peerLen) == 0 {
-                let pid = peerPid
-                Task { JSONLogger.shared.log("sock.peer", data: ["pid": Int(pid)]) }
+            // Authenticate every accepted Unix domain socket peer before reading any bytes.
+            // Reject any connection where getpeereid fails, peerUid != geteuid(), or peerPid <= 0.
+            let expectedUid = geteuid()
+            switch peerAuthenticator(clientSocket) {
+            case .getpeereidFailed(let err, let pid):
+                close(clientSocket)
+                let rejectedPid = Int(pid ?? 0)
+                let rejectedErr = Int(err)
+                Task {
+                    JSONLogger.shared.log("sock.auth.reject", data: [
+                        "reason": "getpeereid_failed",
+                        "errno": rejectedErr,
+                        "pid": rejectedPid,
+                        "uid": -1
+                    ])
+                }
+                continue
+            case .resolved(let peerUid, let peerGid, let peerPid):
+                guard peerUid == expectedUid && peerPid > 0 else {
+                    close(clientSocket)
+                    let reason = peerUid != expectedUid ? "uid_mismatch" : "invalid_pid"
+                    let rejectedPid = Int(peerPid)
+                    let rejectedUid = Int(peerUid)
+                    let expectedUidInt = Int(expectedUid)
+                    Task {
+                        JSONLogger.shared.log("sock.auth.reject", data: [
+                            "reason": reason,
+                            "pid": rejectedPid,
+                            "uid": rejectedUid,
+                            "expectedUid": expectedUidInt
+                        ])
+                    }
+                    continue
+                }
+                let pid = Int(peerPid)
+                let uid = Int(peerUid)
+                let gid = Int(peerGid)
+                Task {
+                    JSONLogger.shared.log("sock.peer", data: [
+                        "pid": pid,
+                        "uid": uid,
+                        "gid": gid
+                    ])
+                }
             }
 
             // #1: SO_NOSIGPIPE on the accepted socket. macOS has no MSG_NOSIGNAL,
@@ -496,6 +568,7 @@ class SocketServer {
 enum SocketError: Error {
     case socketCreationFailed(Int32)
     case bindFailed(Int32)
+    case chmodFailed(Int32)
     case listenFailed(Int32)
     case socketPathTooLong
 
@@ -505,6 +578,8 @@ enum SocketError: Error {
             return "Failed to create socket: \(String(cString: strerror(errno)))"
         case .bindFailed(let errno):
             return "Failed to bind socket: \(String(cString: strerror(errno)))"
+        case .chmodFailed(let errno):
+            return "Failed to set socket permissions (0600): \(String(cString: strerror(errno)))"
         case .listenFailed(let errno):
             return "Failed to listen on socket: \(String(cString: strerror(errno)))"
         case .socketPathTooLong:

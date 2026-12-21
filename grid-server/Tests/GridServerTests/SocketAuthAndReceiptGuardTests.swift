@@ -1,0 +1,915 @@
+import CoreGraphics
+import Foundation
+import XCTest
+@testable import GridServer
+
+// MARK: - Test Fakes
+
+private final class FakeReceiptStateProvider: StateProvider, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _state: WindowManagerState
+
+    init(state: WindowManagerState) {
+        self._state = state
+    }
+
+    func setState(_ state: WindowManagerState) {
+        lock.withLock { _state = state }
+    }
+
+    func getState() async -> WindowManagerState {
+        lock.withLock { _state }
+    }
+
+    func refreshWindowAXProperties(_ windowID: UInt32) async -> WindowState? {
+        nil
+    }
+}
+
+private final class FakeInputSynthesizer: InputSynthesizing, @unchecked Sendable {
+    enum Action: Equatable {
+        case move(CGPoint)
+        case click(CGPoint?, MouseButton, Int)
+        case drag(CGPoint, CGPoint, MouseButton, Int)
+        case scroll(CGPoint?, Int, Int)
+        case type(String)
+        case press(KeyCombo, Int)
+    }
+
+    let queue = DispatchQueue(label: "test.fake.input.synthesizer")
+    var displayFrames: [CGRect] = []
+
+    private let lock = NSLock()
+    private var _currentPosition: CGPoint = .zero
+    private var _actions: [Action] = []
+
+    var currentPosition: CGPoint {
+        get { lock.withLock { _currentPosition } }
+        set { lock.withLock { _currentPosition = newValue } }
+    }
+
+    var actions: [Action] {
+        lock.withLock { _actions }
+    }
+
+    func position() -> CGPoint {
+        currentPosition
+    }
+
+    func move(to point: CGPoint) throws {
+        lock.withLock {
+            _currentPosition = point
+            _actions.append(.move(point))
+        }
+    }
+
+    func click(at point: CGPoint?, button: MouseButton, count: Int, flags: CGEventFlags) throws -> CGPoint {
+        let resolved = point ?? currentPosition
+        lock.withLock {
+            _currentPosition = resolved
+            _actions.append(.click(point, button, count))
+        }
+        return resolved
+    }
+
+    func drag(from: CGPoint, to: CGPoint, button: MouseButton, steps: Int, flags: CGEventFlags) throws {
+        lock.withLock {
+            _currentPosition = to
+            _actions.append(.drag(from, to, button, steps))
+        }
+    }
+
+    func scroll(at point: CGPoint?, dx: Int, dy: Int, flags: CGEventFlags) throws -> CGPoint {
+        let resolved = point ?? currentPosition
+        lock.withLock {
+            _currentPosition = resolved
+            _actions.append(.scroll(point, dx, dy))
+        }
+        return resolved
+    }
+
+    func type(_ text: String, stillFocused: (() -> Bool)?, pid: pid_t?) throws {
+        lock.withLock {
+            _actions.append(.type(text))
+        }
+    }
+
+    func press(_ combo: KeyCombo, count: Int, stillFocused: (() -> Bool)?, pid: pid_t?) throws {
+        lock.withLock {
+            _actions.append(.press(combo, count))
+        }
+    }
+}
+
+// MARK: - Tests
+
+final class SocketAuthAndReceiptGuardTests: XCTestCase {
+
+    // MARK: - Socket Helpers
+
+    private func makeTempSocketPath() -> String {
+        "/tmp/gs-auth-\(UUID().uuidString.prefix(8)).sock"
+    }
+
+    private func connectClient(to path: String) throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        SocketServer.setNoSigPipe(fd)
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        _ = withUnsafeMutablePointer(to: &addr.sun_path.0) { ptr in
+            path.withCString { strcpy(ptr, $0) }
+        }
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
+                connect(fd, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if rc != 0 {
+            let err = errno
+            close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        return fd
+    }
+
+    private func setRecvTimeout(_ fd: Int32, timeout: TimeInterval) {
+        let sec = Int(timeout)
+        let usec = Int32((timeout - Double(sec)) * 1_000_000)
+        var tv = timeval(tv_sec: sec, tv_usec: usec)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    private func encodeLine(_ message: Message) throws -> [UInt8] {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var data = try encoder.encode(message)
+        data.append(UInt8(ascii: "\n"))
+        return [UInt8](data)
+    }
+
+    @discardableResult
+    private func sendAll(_ bytes: [UInt8], to fd: Int32) -> WriteResult {
+        FullWrite.writeAll(bytes, retryOnWouldBlock: false) { ptr, len in
+            (send(fd, ptr, len, 0), errno)
+        }
+    }
+
+    private func readLine(from fd: Int32, timeout: TimeInterval = 2.0) -> Data? {
+        setRecvTimeout(fd, timeout: timeout)
+        var data = Data()
+        var byte: UInt8 = 0
+        while true {
+            let n = recv(fd, &byte, 1, 0)
+            if n == 1 {
+                if byte == UInt8(ascii: "\n") { return data }
+                data.append(byte)
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                return data.isEmpty ? nil : data
+            }
+        }
+    }
+
+    private func decodeMessage(_ data: Data) throws -> Message {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(Message.self, from: data)
+    }
+
+    private func waitUntil(timeout: TimeInterval = 2.0, _ predicate: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if predicate() { return true }
+            usleep(5_000)
+        }
+        return predicate()
+    }
+
+    // MARK: - Receipt / RPC Helpers
+
+    private func makeState(
+        displays: [DisplayState]
+    ) -> WindowManagerState {
+        var state = WindowManagerState()
+        state.displays = displays
+        return state
+    }
+
+    private func makePrimaryDisplay(uuid: String = "DISP-PRIMARY", spaceID: UInt64 = 42) -> DisplayState {
+        DisplayState(
+            uuid: uuid,
+            currentSpaceID: spaceID,
+            spaces: [spaceID],
+            displayID: 1,
+            name: "Built-in Retina",
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 25, width: 1440, height: 875),
+            backingScaleFactor: 2.0,
+            isMain: true
+        )
+    }
+
+    private func makeNegativeSecondaryDisplay(uuid: String = "DISP-LEFT", spaceID: UInt64 = 77) -> DisplayState {
+        DisplayState(
+            uuid: uuid,
+            currentSpaceID: spaceID,
+            spaces: [spaceID],
+            displayID: 2,
+            name: "External Left",
+            frame: CGRect(x: -1920, y: -200, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: -1920, y: -200, width: 1920, height: 1080),
+            backingScaleFactor: 2.0,
+            isMain: false
+        )
+    }
+
+    private func makeReceiptDict(
+        receiptId: String = "rcpt-001",
+        geometryRevision: Any = 5,
+        policyRevision: Any = 2,
+        displayKey: String = "displayUuid",
+        displayUuid: String = "DISP-PRIMARY",
+        spaceKey: String = "spaceId",
+        spaceId: Any = 42,
+        sourceRectPt: [String: Any] = ["x": 0.0, "y": 0.0, "width": 1440.0, "height": 900.0],
+        imagePx: [String: Any] = ["width": 2880.0, "height": 1800.0],
+        scale: Any = 2.0,
+        redactions: [[String: Any]] = [],
+        staleAfterMs: Any = 5000,
+        ptsNs: Any = 123_456_789_000
+    ) -> [String: Any] {
+        return [
+            "receiptId": receiptId,
+            "geometryRevision": geometryRevision,
+            "policyRevision": policyRevision,
+            displayKey: displayUuid,
+            spaceKey: spaceId,
+            "sourceRectPt": sourceRectPt,
+            "imagePx": imagePx,
+            "scale": scale,
+            "redactions": redactions,
+            "staleAfterMs": staleAfterMs,
+            "ptsNs": ptsNs
+        ]
+    }
+
+    private func makeConfiguredHandler(
+        displays: [DisplayState],
+        revision: Int
+    ) -> (MessageHandler, FakeInputSynthesizer, FakeReceiptStateProvider, GridGeometryNotifier) {
+        let handler = MessageHandler()
+        let synth = FakeInputSynthesizer()
+        let stateProvider = FakeReceiptStateProvider(state: makeState(displays: displays))
+        let notifier = GridGeometryNotifier()
+        for _ in 0..<revision {
+            notifier.notifyGeometryChanged(reason: "test.setup")
+        }
+        handler.inputSynthesizer = synth
+        handler.inputStateProvider = stateProvider
+        handler.geometryNotifier = notifier
+        handler.finalizeRegistration()
+        return (handler, synth, stateProvider, notifier)
+    }
+
+    private func dispatchRPC(
+        _ handler: MessageHandler,
+        method: String,
+        params: [String: Any]
+    ) -> Response {
+        let exp = expectation(description: "rpc \(method)")
+        var captured: Response?
+        let request = Request(
+            id: "req-\(UUID().uuidString.prefix(6))",
+            method: method,
+            params: params.mapValues { AnyCodable($0) }
+        )
+        handler.handle(request: request) { response in
+            captured = response
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+        return captured!
+    }
+
+    // MARK: - 1. Socket Permissions & Peer Authentication
+
+    func testSocketStartSets0600Permissions() throws {
+        let path = makeTempSocketPath()
+        let server = SocketServer(socketPath: path)
+        try server.start()
+        defer { server.stop() }
+
+        var st = stat()
+        XCTAssertEqual(stat(path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, mode_t(0o600), "socket must be chmod 0600")
+    }
+
+    func testDefaultPeerAuthenticatorAcceptsSameUidClient() throws {
+        let path = makeTempSocketPath()
+        let handler = MessageHandler()
+        handler.register(method: "test.ping") { req, completion in
+            completion(Response(id: req.id, result: AnyCodable(["pong": true])))
+        }
+        handler.finalizeRegistration()
+
+        let server = SocketServer(socketPath: path, sendTimeout: 0.5)
+        server.messageHandler = handler
+        try server.start()
+        defer { server.stop() }
+
+        let client = try connectClient(to: path)
+        defer { close(client) }
+
+        let req = Message(request: Request(id: "same-uid-1", method: "test.ping"))
+        XCTAssertEqual(sendAll(try encodeLine(req), to: client), .ok)
+
+        guard let line = readLine(from: client, timeout: 2.0) else {
+            XCTFail("same-UID client must receive response")
+            return
+        }
+        let reply = try decodeMessage(line)
+        XCTAssertEqual(reply.response?.id, "same-uid-1")
+        XCTAssertNil(reply.response?.error)
+    }
+
+    func testPeerAuthRejectsUidMismatchAndLogsEventBeforeReadingBytes() throws {
+        let path = makeTempSocketPath()
+        let handler = MessageHandler()
+        let stateLock = NSLock()
+        var handlerInvoked = false
+        var sawRejectLog = false
+
+        handler.register(method: "test.ping") { req, completion in
+            stateLock.withLock { handlerInvoked = true }
+            completion(Response(id: req.id, result: AnyCodable(["pong": true])))
+        }
+        handler.finalizeRegistration()
+
+        let prevObserver = JSONLogger.shared._test_observer
+        JSONLogger.shared._test_observer = { ev in
+            if ev == "sock.auth.reject" {
+                stateLock.withLock { sawRejectLog = true }
+            }
+        }
+        defer { JSONLogger.shared._test_observer = prevObserver }
+
+        let server = SocketServer(
+            socketPath: path,
+            sendTimeout: 0.5,
+            peerAuthenticator: { _ in
+                .resolved(uid: geteuid() &+ 42, gid: getegid(), pid: getpid())
+            }
+        )
+        server.messageHandler = handler
+        try server.start()
+        defer { server.stop() }
+
+        let client = try connectClient(to: path)
+        defer { close(client) }
+
+        _ = sendAll(try encodeLine(Message(request: Request(id: "bad-uid", method: "test.ping"))), to: client)
+
+        setRecvTimeout(client, timeout: 1.0)
+        var probe: UInt8 = 0
+        XCTAssertLessThanOrEqual(recv(client, &probe, 1, 0), 0, "UID mismatch must close socket immediately")
+        XCTAssertTrue(waitUntil(timeout: 1.0) { stateLock.withLock { sawRejectLog } }, "must log sock.auth.reject")
+        XCTAssertTrue(server.getClientSockets().isEmpty)
+        XCTAssertFalse(stateLock.withLock { handlerInvoked }, "must reject before reading any bytes")
+    }
+
+    func testPeerAuthRejectsGetpeereidFailureBeforeReadingBytes() throws {
+        let path = makeTempSocketPath()
+        let handler = MessageHandler()
+        let stateLock = NSLock()
+        var handlerInvoked = false
+        var sawRejectLog = false
+
+        handler.register(method: "test.ping") { req, completion in
+            stateLock.withLock { handlerInvoked = true }
+            completion(Response(id: req.id, result: AnyCodable(["pong": true])))
+        }
+        handler.finalizeRegistration()
+
+        let prevObserver = JSONLogger.shared._test_observer
+        JSONLogger.shared._test_observer = { ev in
+            if ev == "sock.auth.reject" {
+                stateLock.withLock { sawRejectLog = true }
+            }
+        }
+        defer { JSONLogger.shared._test_observer = prevObserver }
+
+        let server = SocketServer(
+            socketPath: path,
+            sendTimeout: 0.5,
+            peerAuthenticator: { _ in
+                .getpeereidFailed(errno: EACCES, pid: getpid())
+            }
+        )
+        server.messageHandler = handler
+        try server.start()
+        defer { server.stop() }
+
+        let client = try connectClient(to: path)
+        defer { close(client) }
+
+        _ = sendAll(try encodeLine(Message(request: Request(id: "peereid-fail", method: "test.ping"))), to: client)
+
+        setRecvTimeout(client, timeout: 1.0)
+        var probe: UInt8 = 0
+        XCTAssertLessThanOrEqual(recv(client, &probe, 1, 0), 0, "getpeereid failure must close socket immediately")
+        XCTAssertTrue(waitUntil(timeout: 1.0) { stateLock.withLock { sawRejectLog } }, "must log sock.auth.reject")
+        XCTAssertTrue(server.getClientSockets().isEmpty)
+        XCTAssertFalse(stateLock.withLock { handlerInvoked })
+    }
+
+    func testPeerAuthRejectsNonPositivePidBeforeReadingBytes() throws {
+        let path = makeTempSocketPath()
+        let handler = MessageHandler()
+        let stateLock = NSLock()
+        var handlerInvoked = false
+        var sawRejectLog = false
+
+        handler.register(method: "test.ping") { req, completion in
+            stateLock.withLock { handlerInvoked = true }
+            completion(Response(id: req.id, result: AnyCodable(["pong": true])))
+        }
+        handler.finalizeRegistration()
+
+        let prevObserver = JSONLogger.shared._test_observer
+        JSONLogger.shared._test_observer = { ev in
+            if ev == "sock.auth.reject" {
+                stateLock.withLock { sawRejectLog = true }
+            }
+        }
+        defer { JSONLogger.shared._test_observer = prevObserver }
+
+        let server = SocketServer(
+            socketPath: path,
+            sendTimeout: 0.5,
+            peerAuthenticator: { _ in
+                .resolved(uid: geteuid(), gid: getegid(), pid: 0)
+            }
+        )
+        server.messageHandler = handler
+        try server.start()
+        defer { server.stop() }
+
+        let client = try connectClient(to: path)
+        defer { close(client) }
+
+        _ = sendAll(try encodeLine(Message(request: Request(id: "bad-pid", method: "test.ping"))), to: client)
+
+        setRecvTimeout(client, timeout: 1.0)
+        var probe: UInt8 = 0
+        XCTAssertLessThanOrEqual(recv(client, &probe, 1, 0), 0, "peerPid <= 0 must close socket immediately")
+        XCTAssertTrue(waitUntil(timeout: 1.0) { stateLock.withLock { sawRejectLog } }, "must log sock.auth.reject")
+        XCTAssertTrue(server.getClientSockets().isEmpty)
+        XCTAssertFalse(stateLock.withLock { handlerInvoked })
+    }
+
+    // MARK: - 2. Coordinate Rosetta Stone Translation (Retina 2x & Negative-Origin Displays)
+
+    func testValidReceiptTranslatesRetina2xImageCoordinatesOnClickAndMove() {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        let receipt = makeReceiptDict(
+            geometryRevision: 5,
+            displayUuid: "DISP-PRIMARY",
+            spaceId: 42,
+            sourceRectPt: ["x": 0.0, "y": 0.0, "width": 1440.0, "height": 900.0],
+            imagePx: ["width": 2880.0, "height": 1800.0],
+            scale: 2.0
+        )
+
+        let clickResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "imageX": 200,
+            "imageY": 500,
+            "receipt": receipt
+        ])
+        XCTAssertNil(clickResp.error, "valid Retina 2x receipt click must succeed: \(String(describing: clickResp.error))")
+        XCTAssertEqual(synth.actions.count, 1)
+        XCTAssertEqual(synth.actions[0], .click(CGPoint(x: 100.0, y: 250.0), .left, 1))
+
+        let moveResp = dispatchRPC(handler, method: "input.mouse.move", params: [
+            "imageX": 2879,
+            "imageY": 1799,
+            "receipt": receipt
+        ])
+        XCTAssertNil(moveResp.error)
+        XCTAssertEqual(synth.actions.count, 2)
+        XCTAssertEqual(synth.actions[1], .move(CGPoint(x: 1439.5, y: 899.5)))
+    }
+
+    func testValidReceiptTranslatesNegativeOriginSecondaryDisplayImageCoordinates() {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [
+                makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42),
+                makeNegativeSecondaryDisplay(uuid: "DISP-LEFT", spaceID: 77)
+            ],
+            revision: 9
+        )
+        // Also exercise displayUUID / spaceID wire-alias spellings and string spaceID.
+        let receipt = makeReceiptDict(
+            geometryRevision: 9,
+            displayKey: "displayUUID",
+            displayUuid: "DISP-LEFT",
+            spaceKey: "spaceID",
+            spaceId: "77",
+            sourceRectPt: ["x": -1920.0, "y": -200.0, "width": 1920.0, "height": 1080.0],
+            imagePx: ["width": 3840.0, "height": 2160.0],
+            scale: 2.0
+        )
+
+        let resp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "imageX": 300,
+            "imageY": 400,
+            "receipt": receipt
+        ])
+        XCTAssertNil(resp.error, "negative-origin secondary display translation must succeed")
+        XCTAssertEqual(synth.actions, [.click(CGPoint(x: -1770.0, y: 0.0), .left, 1)])
+
+        // Drag with image coordinates on negative-origin display.
+        let dragResp = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromImageX": 0,
+            "fromImageY": 0,
+            "toImageX": 1920,
+            "toImageY": 1080,
+            "receipt": receipt
+        ])
+        XCTAssertNil(dragResp.error)
+        XCTAssertEqual(synth.actions.last, .drag(CGPoint(x: -1920.0, y: -200.0), CGPoint(x: -960.0, y: 340.0), .left, 12))
+    }
+
+    // MARK: - 3. Stale Receipt Rejections (-32003 / ERR_STALE_RECEIPT)
+
+    func testStaleGeometryRevisionFailsClosedWith32003() {
+        let (handler, synth, _, notifier) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        // Advance revision to 6 so receipt(5) is stale.
+        notifier.notifyGeometryChanged(reason: "layout.apply")
+
+        let staleReceipt = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+        let resp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 100,
+            "y": 100,
+            "receipt": staleReceipt
+        ])
+        XCTAssertEqual(resp.error?.code, -32003)
+        XCTAssertTrue(synth.actions.isEmpty, "stale receipt must fail closed before synthesizing any input")
+
+        // Also check keyboard RPCs fail closed on stale receipt.
+        let typeResp = dispatchRPC(handler, method: "input.key.type", params: [
+            "text": "hello",
+            "receipt": staleReceipt
+        ])
+        XCTAssertEqual(typeResp.error?.code, -32003)
+
+        let pressResp = dispatchRPC(handler, method: "input.key.press", params: [
+            "key": "enter",
+            "receipt": staleReceipt
+        ])
+        XCTAssertEqual(pressResp.error?.code, -32003)
+        XCTAssertTrue(synth.actions.isEmpty)
+    }
+
+    func testActiveSpaceIdMismatchFailsClosedWith32003() {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 99)],
+            revision: 5
+        )
+        let receipt = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-PRIMARY", spaceId: 42)
+
+        let resp = dispatchRPC(handler, method: "input.mouse.move", params: [
+            "x": 200,
+            "y": 200,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(resp.error?.code, -32003)
+        XCTAssertTrue(synth.actions.isEmpty)
+    }
+
+    func testMissingDisplayUuidFailsClosedWith32003() {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        let receipt = makeReceiptDict(geometryRevision: 5, displayUuid: "DISP-GONE", spaceId: 42)
+
+        let resp = dispatchRPC(handler, method: "input.mouse.scroll", params: [
+            "x": 200,
+            "y": 200,
+            "dy": -10,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(resp.error?.code, -32003)
+        XCTAssertTrue(synth.actions.isEmpty)
+    }
+
+    // MARK: - 4. Malformed / Non-Finite Receipt & Out-of-Bounds Coordinates (-32602)
+
+    func testMalformedAndNonFiniteReceiptsFailClosedWith32602() {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+
+        let badReceipts: [(String, Any)] = [
+            ("non-object", "not-a-receipt"),
+            ("zero spaceId", makeReceiptDict(geometryRevision: 5, spaceId: 0)),
+            ("zero string spaceId", makeReceiptDict(geometryRevision: 5, spaceId: "0")),
+            ("NaN sourceRectPt.x", makeReceiptDict(
+                geometryRevision: 5,
+                sourceRectPt: ["x": Double.nan, "y": 0.0, "width": 1440.0, "height": 900.0]
+            )),
+            ("Inf sourceRectPt.width", makeReceiptDict(
+                geometryRevision: 5,
+                sourceRectPt: ["x": 0.0, "y": 0.0, "width": Double.infinity, "height": 900.0]
+            )),
+            ("zero sourceRectPt.height", makeReceiptDict(
+                geometryRevision: 5,
+                sourceRectPt: ["x": 0.0, "y": 0.0, "width": 1440.0, "height": 0.0]
+            )),
+            ("negative imagePx.width", makeReceiptDict(
+                geometryRevision: 5,
+                imagePx: ["width": -2880.0, "height": 1800.0]
+            )),
+            ("invalid redaction rect width=0", makeReceiptDict(
+                geometryRevision: 5,
+                redactions: [["rectPt": ["x": 10.0, "y": 10.0, "width": 0.0, "height": 50.0], "tier": "hard", "reason": "pw"]]
+            )),
+            ("non-finite redaction rect", makeReceiptDict(
+                geometryRevision: 5,
+                redactions: [["rectPt": ["x": 10.0, "y": Double.nan, "width": 50.0, "height": 50.0], "tier": "hard"]]
+            ))
+        ]
+
+        for (label, badReceipt) in badReceipts {
+            let resp = dispatchRPC(handler, method: "input.mouse.click", params: [
+                "x": 100,
+                "y": 100,
+                "receipt": badReceipt
+            ])
+            XCTAssertEqual(resp.error?.code, -32602, "case '\(label)' must fail closed with -32602")
+        }
+        XCTAssertTrue(synth.actions.isEmpty)
+    }
+
+    func testOutOfBoundsAndNonFiniteImageCoordinatesFailClosedWith32602() {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        let receipt = makeReceiptDict(
+            geometryRevision: 5,
+            sourceRectPt: ["x": 0.0, "y": 0.0, "width": 1440.0, "height": 900.0],
+            imagePx: ["width": 2880.0, "height": 1800.0]
+        )
+
+        let badCoords: [(String, Double, Double)] = [
+            ("imageX == width", 2880.0, 100.0),
+            ("imageY == height", 100.0, 1800.0),
+            ("imageX < 0", -0.1, 100.0),
+            ("imageY < 0", 100.0, -1.0),
+            ("imageX NaN", Double.nan, 100.0),
+            ("imageY Infinity", 100.0, Double.infinity)
+        ]
+
+        for (label, ix, iy) in badCoords {
+            let resp = dispatchRPC(handler, method: "input.mouse.click", params: [
+                "imageX": ix,
+                "imageY": iy,
+                "receipt": receipt
+            ])
+            XCTAssertEqual(resp.error?.code, -32602, "case '\(label)' must reject with -32602")
+        }
+
+        // imageX/imageY without receipt must fail closed with -32602.
+        let noReceiptResp = dispatchRPC(handler, method: "input.mouse.move", params: [
+            "imageX": 100,
+            "imageY": 100
+        ])
+        XCTAssertEqual(noReceiptResp.error?.code, -32602)
+        XCTAssertTrue(synth.actions.isEmpty)
+    }
+
+    // MARK: - 5. Redacted Target Rejections (-32002 / ERR_REDACTED_TARGET)
+
+    func testPointInsideRedactionRectFailsClosedWith32002() {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        let receipt = makeReceiptDict(
+            geometryRevision: 5,
+            sourceRectPt: ["x": 0.0, "y": 0.0, "width": 1440.0, "height": 900.0],
+            imagePx: ["width": 2880.0, "height": 1800.0],
+            redactions: [
+                [
+                    "rectPt": ["x": 100.0, "y": 100.0, "width": 200.0, "height": 150.0],
+                    "tier": "strict",
+                    "reason": "password_field"
+                ]
+            ]
+        )
+
+        // Global point inside redaction rect.
+        let globalResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "x": 150,
+            "y": 175,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(globalResp.error?.code, -32002)
+
+        // Translated imageX/imageY landing inside redaction rect: (300/2, 350/2) = (150, 175).
+        let imageResp = dispatchRPC(handler, method: "input.mouse.move", params: [
+            "imageX": 300,
+            "imageY": 350,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(imageResp.error?.code, -32002)
+
+        // Click with omitted x/y while current cursor sits inside redaction rect.
+        synth.currentPosition = CGPoint(x: 200, y: 200)
+        let cursorResp = dispatchRPC(handler, method: "input.mouse.click", params: [
+            "receipt": receipt
+        ])
+        XCTAssertEqual(cursorResp.error?.code, -32002)
+
+        // Scroll inside redaction rect.
+        let scrollResp = dispatchRPC(handler, method: "input.mouse.scroll", params: [
+            "x": 100,
+            "y": 100,
+            "dy": -5,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(scrollResp.error?.code, -32002)
+
+        XCTAssertTrue(synth.actions.isEmpty, "redacted targets must never synthesize any input")
+    }
+
+    func testDragCrossingOrTouchingRedactionRectFailsClosedWith32002() {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 5
+        )
+        let receipt = makeReceiptDict(
+            geometryRevision: 5,
+            sourceRectPt: ["x": 0.0, "y": 0.0, "width": 1440.0, "height": 900.0],
+            imagePx: ["width": 2880.0, "height": 1800.0],
+            redactions: [
+                [
+                    "rectPt": ["x": 200.0, "y": 200.0, "width": 100.0, "height": 100.0],
+                    "tier": "hard",
+                    "reason": "secret_overlay"
+                ]
+            ]
+        )
+
+        // Neither endpoint is inside [200,300]x[200,300], but diagonal crosses straight through it.
+        let crossResp = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromX": 100,
+            "fromY": 100,
+            "toX": 400,
+            "toY": 400,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(crossResp.error?.code, -32002)
+
+        // Horizontal drag via image coordinates crossing the redaction rect.
+        let imageCrossResp = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromImageX": 200,  // global x = 100
+            "fromImageY": 500,  // global y = 250
+            "toImageX": 800,    // global x = 400
+            "toImageY": 500,    // global y = 250
+            "receipt": receipt
+        ])
+        XCTAssertEqual(imageCrossResp.error?.code, -32002)
+        XCTAssertTrue(synth.actions.isEmpty)
+
+        // Drag whose bounding box overlaps the redaction rect, but the actual segment misses it, MUST succeed.
+        // Segment (0, 280) -> (220, 500): at x = 200, y = 480 > 300 (clean miss).
+        let missResp = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromX": 0,
+            "fromY": 280,
+            "toX": 220,
+            "toY": 500,
+            "receipt": receipt
+        ])
+        XCTAssertNil(missResp.error, "non-intersecting drag must succeed")
+        XCTAssertEqual(synth.actions, [.drag(CGPoint(x: 0, y: 280), CGPoint(x: 220, y: 500), .left, 12)])
+
+        // Drag with `from` endpoint inside redaction rect fails closed.
+        let fromInsideResp = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromX": 250,
+            "fromY": 250,
+            "toX": 500,
+            "toY": 500,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(fromInsideResp.error?.code, -32002)
+
+        // Drag with `to` endpoint inside redaction rect fails closed.
+        let toInsideResp = dispatchRPC(handler, method: "input.mouse.drag", params: [
+            "fromX": 50,
+            "fromY": 50,
+            "toX": 250,
+            "toY": 250,
+            "receipt": receipt
+        ])
+        XCTAssertEqual(toInsideResp.error?.code, -32002)
+        XCTAssertEqual(synth.actions.count, 1, "only the non-intersecting drag may have been synthesized")
+    }
+
+    func testValidReceiptAllowsKeyboardAndJsonWireDecodedRequests() throws {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 7
+        )
+        let receipt = makeReceiptDict(geometryRevision: 7, displayUuid: "DISP-PRIMARY", spaceId: 42)
+
+        let typeResp = dispatchRPC(handler, method: "input.key.type", params: [
+            "text": "ok",
+            "receipt": receipt
+        ])
+        XCTAssertNil(typeResp.error)
+
+        let pressResp = dispatchRPC(handler, method: "input.key.press", params: [
+            "key": "cmd+s",
+            "receipt": receipt
+        ])
+        XCTAssertNil(pressResp.error)
+        XCTAssertEqual(synth.actions.count, 2)
+
+        // Exercise real JSON wire decoding through Message -> Request -> AnyCodable -> MessageHandler.
+        let wireJSON = """
+        {
+          "type": "request",
+          "request": {
+            "id": "wire-1",
+            "method": "input.mouse.click",
+            "params": {
+              "imageX": 400,
+              "imageY": 600,
+              "receipt": {
+                "receiptId": "rcpt-wire-1",
+                "geometryRevision": 7,
+                "policyRevision": 1,
+                "displayUuid": "DISP-PRIMARY",
+                "spaceId": 42,
+                "sourceRectPt": {"x": 0, "y": 0, "width": 1440, "height": 900},
+                "imagePx": {"width": 2880, "height": 1800},
+                "scale": 2.0,
+                "redactions": [
+                  {"rectPt": {"x": 800, "y": 600, "width": 100, "height": 50}, "tier": "hard", "reason": "token"}
+                ],
+                "staleAfterMs": 3000,
+                "ptsNs": 987654321000
+              }
+            }
+          }
+        }
+        """
+        let decoded = try decodeMessage(Data(wireJSON.utf8))
+        guard let wireRequest = decoded.request else {
+            XCTFail("expected decoded request")
+            return
+        }
+        let exp = expectation(description: "wire rpc")
+        var wireResponse: Response?
+        handler.handle(request: wireRequest) { resp in
+            wireResponse = resp
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertNil(wireResponse?.error)
+        XCTAssertEqual(synth.actions.last, .click(CGPoint(x: 200.0, y: 300.0), .left, 1))
+    }
+
+    // MARK: - 6. Backwards Compatibility Without Receipt
+
+    func testInputCallsWithoutReceiptRemainBackwardsCompatible() {
+        let (handler, synth, _, _) = makeConfiguredHandler(
+            displays: [makePrimaryDisplay(uuid: "DISP-PRIMARY", spaceID: 42)],
+            revision: 0
+        )
+        // Even with no geometryNotifier wired, human/CLI calls without receipt must keep working.
+        handler.geometryNotifier = nil
+
+        XCTAssertNil(dispatchRPC(handler, method: "input.mouse.move", params: ["x": 50, "y": 60]).error)
+        XCTAssertNil(dispatchRPC(handler, method: "input.mouse.click", params: ["x": 50, "y": 60]).error)
+        XCTAssertNil(dispatchRPC(handler, method: "input.mouse.drag", params: ["fromX": 10, "fromY": 20, "toX": 30, "toY": 40]).error)
+        XCTAssertNil(dispatchRPC(handler, method: "input.mouse.scroll", params: ["x": 50, "y": 60, "dy": -3]).error)
+        XCTAssertNil(dispatchRPC(handler, method: "input.key.type", params: ["text": "abc"]).error)
+        XCTAssertNil(dispatchRPC(handler, method: "input.key.press", params: ["key": "enter"]).error)
+
+        XCTAssertEqual(synth.actions.count, 6)
+    }
+}

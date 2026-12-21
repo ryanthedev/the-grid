@@ -14,92 +14,255 @@ import ApplicationServices
 extension MessageHandler {
 
     func registerInputHandlers() {
-        register(method: "input.mouse.position") { request, completion in
-            let p = InputSynthesizer.shared.position()
+        register(method: "input.mouse.position") { [weak self] request, completion in
+            let synth = self?.inputSynthesizer ?? InputSynthesizer.shared
+            let p = synth.position()
             completion(Response(id: request.id, result: AnyCodable(["x": p.x, "y": p.y])))
         }
 
-        register(method: "input.mouse.move") { request, completion in
-            guard let point = Self.point(request.params, "x", "y") else {
-                completion(Response(id: request.id, error: ErrorInfo(code: -32602, message: "x and y are required")))
+        register(method: "input.mouse.move") { [weak self] request, completion in
+            guard let self else { return }
+            let params = request.params
+            let receipt: ObserveReceipt?
+            let point: CGPoint
+            do {
+                receipt = try ObserveReceiptGuard.parseOptionalReceipt(from: params)
+                guard let resolved = try ObserveReceiptGuard.resolvePoint(
+                    params: params,
+                    xKey: "x",
+                    yKey: "y",
+                    imageXKey: "imageX",
+                    imageYKey: "imageY",
+                    receipt: receipt,
+                    required: true
+                ) else {
+                    completion(Response(id: request.id, error: ErrorInfo(code: -32602, message: "x and y are required")))
+                    return
+                }
+                point = resolved
+            } catch let err as ObserveReceiptError {
+                self.rejectReceipt(request, err, completion)
+                return
+            } catch {
+                completion(Response(id: request.id, error: ErrorInfo(code: -32602, message: "\(error)")))
                 return
             }
-            Self.synthesize(request, completion) { _ in
-                try InputSynthesizer.shared.move(to: point)
+
+            self.synthesize(request, completion, receipt: receipt, receiptTarget: .point(point)) { synth, _ in
+                try synth.move(to: point)
                 return ["x": point.x, "y": point.y]
             }
         }
 
-        register(method: "input.mouse.click") { request, completion in
+        register(method: "input.mouse.click") { [weak self] request, completion in
+            guard let self else { return }
             let params = request.params
-            let point = Self.point(params, "x", "y")
+            let receipt: ObserveReceipt?
+            let point: CGPoint?
+            do {
+                receipt = try ObserveReceiptGuard.parseOptionalReceipt(from: params)
+                point = try ObserveReceiptGuard.resolvePoint(
+                    params: params,
+                    xKey: "x",
+                    yKey: "y",
+                    imageXKey: "imageX",
+                    imageYKey: "imageY",
+                    receipt: receipt,
+                    required: false
+                )
+            } catch let err as ObserveReceiptError {
+                self.rejectReceipt(request, err, completion)
+                return
+            } catch {
+                completion(Response(id: request.id, error: ErrorInfo(code: -32602, message: "\(error)")))
+                return
+            }
+
             let button = MouseButton(rawValue: Self.string(params, "button") ?? "left") ?? .left
             let count = Self.int(params, "count") ?? 1
             let modifiers = Self.string(params, "modifiers")
-            Self.synthesize(request, completion, focusing: Self.windowID(params),
-                            reaching: { point ?? InputSynthesizer.shared.position() }) { _ in
+            let synth = self.inputSynthesizer
+            // Pin click target before receipt validation when a receipt is supplied so cursor
+            // position cannot drift into a redacted rect between validation and synthesis.
+            let pinnedPoint: CGPoint? = receipt != nil ? (point ?? synth.position()) : point
+            let receiptTarget: ObserveReceiptTarget = pinnedPoint.map { .point($0) } ?? .none
+
+            self.synthesize(
+                request,
+                completion,
+                focusing: Self.windowID(params),
+                reaching: { pinnedPoint ?? synth.position() },
+                receipt: receipt,
+                receiptTarget: receiptTarget
+            ) { synth, _ in
                 let flags = try parseModifierFlags(modifiers)
-                let at = try InputSynthesizer.shared.click(at: point, button: button, count: count, flags: flags)
+                let at = try synth.click(at: pinnedPoint, button: button, count: count, flags: flags)
                 return ["x": at.x, "y": at.y, "button": button.rawValue, "count": count]
             }
         }
 
-        register(method: "input.mouse.drag") { request, completion in
+        register(method: "input.mouse.drag") { [weak self] request, completion in
+            guard let self else { return }
             let params = request.params
-            guard let from = Self.point(params, "fromX", "fromY"),
-                  let to = Self.point(params, "toX", "toY") else {
-                completion(Response(id: request.id, error: ErrorInfo(code: -32602, message: "fromX, fromY, toX, toY are required")))
+            let receipt: ObserveReceipt?
+            let from: CGPoint
+            let to: CGPoint
+            do {
+                receipt = try ObserveReceiptGuard.parseOptionalReceipt(from: params)
+                guard let resolvedFrom = try ObserveReceiptGuard.resolvePoint(
+                    params: params,
+                    xKey: "fromX",
+                    yKey: "fromY",
+                    imageXKey: "fromImageX",
+                    imageYKey: "fromImageY",
+                    receipt: receipt,
+                    required: true
+                ),
+                let resolvedTo = try ObserveReceiptGuard.resolvePoint(
+                    params: params,
+                    xKey: "toX",
+                    yKey: "toY",
+                    imageXKey: "toImageX",
+                    imageYKey: "toImageY",
+                    receipt: receipt,
+                    required: true
+                ) else {
+                    completion(Response(id: request.id, error: ErrorInfo(code: -32602, message: "fromX, fromY, toX, toY are required")))
+                    return
+                }
+                from = resolvedFrom
+                to = resolvedTo
+            } catch let err as ObserveReceiptError {
+                self.rejectReceipt(request, err, completion)
+                return
+            } catch {
+                completion(Response(id: request.id, error: ErrorInfo(code: -32602, message: "\(error)")))
                 return
             }
+
             let button = MouseButton(rawValue: Self.string(params, "button") ?? "left") ?? .left
             let steps = Self.int(params, "steps") ?? 12
             let modifiers = Self.string(params, "modifiers")
-            Self.synthesize(request, completion, focusing: Self.windowID(params), reaching: { from }) { _ in
+            self.synthesize(
+                request,
+                completion,
+                focusing: Self.windowID(params),
+                reaching: { from },
+                receipt: receipt,
+                receiptTarget: .segment(from: from, to: to)
+            ) { synth, _ in
                 let flags = try parseModifierFlags(modifiers)
-                try InputSynthesizer.shared.drag(from: from, to: to, button: button, steps: steps, flags: flags)
+                try synth.drag(from: from, to: to, button: button, steps: steps, flags: flags)
                 return ["from": ["x": from.x, "y": from.y], "to": ["x": to.x, "y": to.y]]
             }
         }
 
-        register(method: "input.mouse.scroll") { request, completion in
+        register(method: "input.mouse.scroll") { [weak self] request, completion in
+            guard let self else { return }
             let params = request.params
-            let point = Self.point(params, "x", "y")
+            let receipt: ObserveReceipt?
+            let point: CGPoint?
+            do {
+                receipt = try ObserveReceiptGuard.parseOptionalReceipt(from: params)
+                point = try ObserveReceiptGuard.resolvePoint(
+                    params: params,
+                    xKey: "x",
+                    yKey: "y",
+                    imageXKey: "imageX",
+                    imageYKey: "imageY",
+                    receipt: receipt,
+                    required: false
+                )
+            } catch let err as ObserveReceiptError {
+                self.rejectReceipt(request, err, completion)
+                return
+            } catch {
+                completion(Response(id: request.id, error: ErrorInfo(code: -32602, message: "\(error)")))
+                return
+            }
+
             let dx = Self.int(params, "dx") ?? 0
             let dy = Self.int(params, "dy") ?? 0
             let modifiers = Self.string(params, "modifiers")
-            Self.synthesize(request, completion, focusing: Self.windowID(params),
-                            reaching: { point ?? InputSynthesizer.shared.position() }) { _ in
+            let synth = self.inputSynthesizer
+            let pinnedPoint: CGPoint? = receipt != nil ? (point ?? synth.position()) : point
+            let receiptTarget: ObserveReceiptTarget = pinnedPoint.map { .point($0) } ?? .none
+
+            self.synthesize(
+                request,
+                completion,
+                focusing: Self.windowID(params),
+                reaching: { pinnedPoint ?? synth.position() },
+                receipt: receipt,
+                receiptTarget: receiptTarget
+            ) { synth, _ in
                 let flags = try parseModifierFlags(modifiers)
-                let at = try InputSynthesizer.shared.scroll(at: point, dx: dx, dy: dy, flags: flags)
+                let at = try synth.scroll(at: pinnedPoint, dx: dx, dy: dy, flags: flags)
                 return ["x": at.x, "y": at.y, "dx": dx, "dy": dy]
             }
         }
 
-        register(method: "input.key.type") { request, completion in
+        register(method: "input.key.type") { [weak self] request, completion in
+            guard let self else { return }
+            let receipt: ObserveReceipt?
+            do {
+                receipt = try ObserveReceiptGuard.parseOptionalReceipt(from: request.params)
+            } catch let err as ObserveReceiptError {
+                self.rejectReceipt(request, err, completion)
+                return
+            } catch {
+                completion(Response(id: request.id, error: ErrorInfo(code: -32602, message: "\(error)")))
+                return
+            }
+
             guard let text = Self.string(request.params, "text") else {
                 completion(Response(id: request.id, error: ErrorInfo(code: -32602, message: "text is required")))
                 return
             }
             let allowSecure = request.params?["allowSecure"]?.value as? Bool ?? false
-            Self.synthesize(request, completion, focusing: Self.windowID(request.params)) { guarded in
+            self.synthesize(
+                request,
+                completion,
+                focusing: Self.windowID(request.params),
+                receipt: receipt,
+                receiptTarget: .none
+            ) { synth, guarded in
                 // A guarded call knows its target app, so it can see where the caret is.
                 if let guarded, !allowSecure, UIAutomation.focusIsSecureField(pid: guarded.pid) {
                     throw UIError.secureField
                 }
-                try InputSynthesizer.shared.type(text, stillFocused: guarded?.stillFocused, pid: guarded?.pid)
+                try synth.type(text, stillFocused: guarded?.stillFocused, pid: guarded?.pid)
                 return ["typed": text.count]
             }
         }
 
-        register(method: "input.key.press") { request, completion in
+        register(method: "input.key.press") { [weak self] request, completion in
+            guard let self else { return }
+            let receipt: ObserveReceipt?
+            do {
+                receipt = try ObserveReceiptGuard.parseOptionalReceipt(from: request.params)
+            } catch let err as ObserveReceiptError {
+                self.rejectReceipt(request, err, completion)
+                return
+            } catch {
+                completion(Response(id: request.id, error: ErrorInfo(code: -32602, message: "\(error)")))
+                return
+            }
+
             guard let spec = Self.string(request.params, "key") else {
                 completion(Response(id: request.id, error: ErrorInfo(code: -32602, message: "key is required (e.g. 'cmd+s', 'enter')")))
                 return
             }
             let count = Self.int(request.params, "count") ?? 1
-            Self.synthesize(request, completion, focusing: Self.windowID(request.params)) { guarded in
+            self.synthesize(
+                request,
+                completion,
+                focusing: Self.windowID(request.params),
+                receipt: receipt,
+                receiptTarget: .none
+            ) { synth, guarded in
                 let combo = try parseKeyCombo(spec)
-                try InputSynthesizer.shared.press(combo, count: count, stillFocused: guarded?.stillFocused, pid: guarded?.pid)
+                try synth.press(combo, count: count, stillFocused: guarded?.stillFocused, pid: guarded?.pid)
                 return ["key": spec, "count": count]
             }
         }
@@ -107,32 +270,109 @@ extension MessageHandler {
 
     // MARK: - Helpers
 
-    /// Refresh the on-screen bounds check, then run `work` on the input queue
+    private func rejectReceipt(
+        _ request: Request,
+        _ error: ObserveReceiptError,
+        _ completion: @escaping (Response) -> Void
+    ) {
+        JSONLogger.shared.log("input.receipt.reject", msg: error.description, data: [
+            "method": request.method,
+            "id": request.id,
+            "code": error.rpcCode
+        ])
+        completion(Response(id: request.id, error: ErrorInfo(code: error.rpcCode, message: error.description)))
+    }
+
+    /// Validate optional ObserveReceipt (fail closed before focus or synthesis),
+    /// refresh the on-screen bounds check, then run `work` on the input queue
     /// (it sleeps between events) and reply from there. With `focusing`, the
     /// window must verifiably hold keyboard focus or nothing is posted.
-    static func synthesize(_ request: Request,
-                           _ completion: @escaping (Response) -> Void,
-                           focusing windowID: UInt32? = nil,
-                           reaching point: (() -> CGPoint)? = nil,
-                           _ work: @escaping (_ guarded: KeyGuard?) throws -> [String: Any]) {
-        func refuse(_ reason: String) {
-            JSONLogger.shared.log("input.err", msg: reason, data: ["method": request.method, "id": request.id, "wid": windowID ?? 0])
-            completion(Response(id: request.id, error: ErrorInfo(code: -32000, message: reason)))
+    private func synthesize(_ request: Request,
+                            _ completion: @escaping (Response) -> Void,
+                            focusing windowID: UInt32? = nil,
+                            reaching point: (() -> CGPoint)? = nil,
+                            receipt: ObserveReceipt? = nil,
+                            receiptTarget: ObserveReceiptTarget = .none,
+                            _ work: @escaping (_ synthesizer: any InputSynthesizing, _ guarded: KeyGuard?) throws -> [String: Any]) {
+        let stateProvider = self.inputStateProvider
+        let synthesizer = self.inputSynthesizer
+
+        func refuse(_ reason: String, code: Int = -32000) {
+            JSONLogger.shared.log("input.err", msg: reason, data: ["method": request.method, "id": request.id, "wid": windowID ?? 0, "code": code])
+            completion(Response(id: request.id, error: ErrorInfo(code: code, message: reason)))
         }
+
         Task {
+            // Fail closed on receipt staleness and redactions BEFORE focusing any window
+            // or posting any synthesized input.
+            if let receipt {
+                let currentState = await stateProvider.getState()
+                let currentRevision = self.geometryNotifier?.currentRevision
+                do {
+                    try ObserveReceiptGuard.validate(
+                        receipt: receipt,
+                        target: receiptTarget,
+                        currentGeometryRevision: currentRevision,
+                        state: currentState
+                    )
+                } catch let err as ObserveReceiptError {
+                    JSONLogger.shared.log("input.receipt.reject", msg: err.description, data: [
+                        "method": request.method,
+                        "id": request.id,
+                        "code": err.rpcCode,
+                        "receiptId": receipt.receiptId ?? "",
+                        "geometryRevision": receipt.geometryRevision,
+                        "displayUuid": receipt.displayUuid,
+                        "spaceId": receipt.spaceId
+                    ])
+                    completion(Response(id: request.id, error: ErrorInfo(code: err.rpcCode, message: err.description)))
+                    return
+                } catch {
+                    refuse("\(error)", code: ObserveReceiptErrorCode.invalidParams)
+                    return
+                }
+            }
+
             var target: FocusTarget?
             if let windowID {
-                switch await focusAndVerify(windowID) {
+                switch await Self.focusAndVerify(windowID) {
                 case .success(let verified): target = verified
                 case .failure(let refusal):
                     refuse(refusal.reason)
                     return
                 }
             }
-            let frames = await StateManager.shared.getState().displays.compactMap { $0.frame }
+
+            let state = await stateProvider.getState()
+
+            // Re-verify receipt freshness after focus acquisition to prevent TOCTOU drift.
+            if let receipt, windowID != nil {
+                let currentRevision = self.geometryNotifier?.currentRevision
+                do {
+                    try ObserveReceiptGuard.validateFreshness(
+                        receipt: receipt,
+                        currentGeometryRevision: currentRevision,
+                        state: state
+                    )
+                } catch let err as ObserveReceiptError {
+                    JSONLogger.shared.log("input.receipt.reject", msg: err.description, data: [
+                        "method": request.method,
+                        "id": request.id,
+                        "code": err.rpcCode,
+                        "phase": "post_focus"
+                    ])
+                    completion(Response(id: request.id, error: ErrorInfo(code: err.rpcCode, message: err.description)))
+                    return
+                } catch {
+                    refuse("\(error)", code: ObserveReceiptErrorCode.staleReceipt)
+                    return
+                }
+            }
+
+            let frames = state.displays.compactMap { $0.frame }
             // displayFrames is only ever touched on the input queue.
-            InputSynthesizer.shared.queue.async {
-                InputSynthesizer.shared.displayFrames = frames
+            synthesizer.queue.async {
+                synthesizer.displayFrames = frames
                 // Focus can move after the check above: during the queue hop, or while a
                 // long string is going out. The synthesizer asks this before every chunk.
                 let guarded: KeyGuard? = target.map { target in
@@ -147,7 +387,7 @@ extension MessageHandler {
                     return
                 }
                 do {
-                    let result = try work(guarded)
+                    let result = try work(synthesizer, guarded)
                     JSONLogger.shared.log("input.ok", data: ["method": request.method, "id": request.id])
                     completion(Response(id: request.id, result: AnyCodable(result)))
                 } catch {
@@ -240,10 +480,5 @@ extension MessageHandler {
 
     static func string(_ params: [String: AnyCodable]?, _ key: String) -> String? {
         params?[key]?.value as? String
-    }
-
-    private static func point(_ params: [String: AnyCodable]?, _ xKey: String, _ yKey: String) -> CGPoint? {
-        guard let x = number(params, xKey), let y = number(params, yKey) else { return nil }
-        return CGPoint(x: x, y: y)
     }
 }

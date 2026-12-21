@@ -120,7 +120,21 @@ func parseModifierFlags(_ spec: String?) throws -> CGEventFlags {
     return try parseKeyCombo("\(spec)+a").flags
 }
 
-final class InputSynthesizer {
+/// Protocol seam for input synthesis so RPC handlers can be tested without posting
+/// real CGEvents to the host desktop.
+protocol InputSynthesizing: AnyObject, Sendable {
+    var queue: DispatchQueue { get }
+    var displayFrames: [CGRect] { get set }
+    func position() -> CGPoint
+    func move(to point: CGPoint) throws
+    func click(at point: CGPoint?, button: MouseButton, count: Int, flags: CGEventFlags) throws -> CGPoint
+    func drag(from: CGPoint, to: CGPoint, button: MouseButton, steps: Int, flags: CGEventFlags) throws
+    func scroll(at point: CGPoint?, dx: Int, dy: Int, flags: CGEventFlags) throws -> CGPoint
+    func type(_ text: String, stillFocused: (() -> Bool)?, pid: pid_t?) throws
+    func press(_ combo: KeyCombo, count: Int, stillFocused: (() -> Bool)?, pid: pid_t?) throws
+}
+
+final class InputSynthesizer: InputSynthesizing, @unchecked Sendable {
     static let shared = InputSynthesizer()
 
     /// Serial queue for synthesis. Handlers run on the cooperative pool and

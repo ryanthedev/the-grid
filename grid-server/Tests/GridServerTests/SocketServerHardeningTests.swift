@@ -422,4 +422,56 @@ final class SocketServerHardeningTests: XCTestCase {
         XCTAssertEqual(result, .failed(EAGAIN))
         XCTAssertEqual(calls, 1, "must not retry EAGAIN when SO_SNDTIMEO timeout semantics apply")
     }
+
+    // MARK: - 5. Socket Permissions (0600) & Peer Authentication
+
+    func testSocketFilePermissionsAre0600OnStart() throws {
+        let path = makeTempSocketPath()
+        let server = SocketServer(socketPath: path)
+        try server.start()
+        defer { server.stop() }
+
+        var st = stat()
+        XCTAssertEqual(stat(path, &st), 0, "socket file must exist after start()")
+        let mode = st.st_mode & 0o777
+        XCTAssertEqual(mode, mode_t(0o600), "socket file permissions must be 0600, got 0o\(String(mode, radix: 8))")
+    }
+
+    func testPeerAuthRejectsUidMismatchBeforeReadingBytes() throws {
+        let path = makeTempSocketPath()
+        let handler = MessageHandler()
+        let lock = NSLock()
+        var handlerCalled = false
+        handler.register(method: "test.secret") { request, completion in
+            lock.withLock { handlerCalled = true }
+            completion(Response(id: request.id, result: AnyCodable(["ok": true])))
+        }
+        handler.finalizeRegistration()
+
+        let mismatchedUid = geteuid() &+ 1
+        let server = SocketServer(
+            socketPath: path,
+            sendTimeout: 0.5,
+            peerAuthenticator: { _ in
+                .resolved(uid: mismatchedUid, gid: getegid(), pid: getpid())
+            }
+        )
+        server.messageHandler = handler
+        try server.start()
+        defer { server.stop() }
+
+        let client = try connectClient(to: path)
+        defer { close(client) }
+
+        // Attempt to send an RPC frame; server must reject on accept before reading bytes.
+        let req = Message(request: Request(id: "unauth-1", method: "test.secret"))
+        _ = sendAll(try encodeLine(req), to: client)
+
+        setRecvTimeout(client, timeout: 1.0)
+        var probe: UInt8 = 0
+        let n = recv(client, &probe, 1, 0)
+        XCTAssertLessThanOrEqual(n, 0, "rejected peer must see immediate EOF/error")
+        XCTAssertTrue(server.getClientSockets().isEmpty, "rejected peer must never be registered")
+        XCTAssertFalse(lock.withLock { handlerCalled }, "RPC handler must never be invoked for rejected peer")
+    }
 }
