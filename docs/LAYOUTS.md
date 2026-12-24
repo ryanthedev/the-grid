@@ -326,11 +326,22 @@ How a pick can end:
 
 - **Focused.** State, borders and (with `--mouse`) the mouse follow.
 - **On a space that is not showing.** macOS switches to that space; grid state,
-  borders and the mouse follow once it is showing (within 5 seconds). The log
-  shows `focus.window.pending`, then `focus.window.confirmed`, or
-  `focus.window.pending.expired` when the switch never came.
-- **Refused** (minimized, hidden, gone): nothing is raised and focus returns to
-  the window that was focused when the picker opened.
+  borders and the mouse follow once it is showing (within 5 seconds). The
+  picked window also becomes the window that space gives focus back to, so the
+  space does not land on the window it had focused before. If the app does not
+  list the window yet when the space arrives, the focus is tried again after
+  0.1 s, then with doubling waits (five retries at most, all inside the 5
+  seconds). A newer focus command ends the wait. The log shows
+  `focus.window.pending`, then `focus.window.confirmed`, or
+  `focus.window.pending.expired` when the switch never came or the app never
+  listed the window; a try that failed logs `warn.focus` with reason
+  `pending_confirm_failed`.
+- **Hidden** (its app hidden with cmd-H): not refused. Focusing the window
+  activates the app, which shows it, and the pick ends like any other: focused,
+  or raised but not confirmable.
+- **Refused** (minimized, gone, or no focus request reached the window server):
+  nothing is raised and focus returns to the window that was focused when the
+  picker opened.
 - **Raised but not confirmable** by accessibility: the pick stands, focus is
   not put back, and grid state follows the focus events macOS reports.
 

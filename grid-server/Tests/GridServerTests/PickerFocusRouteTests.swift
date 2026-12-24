@@ -32,22 +32,24 @@ private final class RecordingWindowController: WindowController, @unchecked Send
     var raiseResults: [UInt32: FocusRaiseResult] = [:]
     var depthProbe: (() -> Int)?
     private(set) var depthAtFocus: [Int] = []
+    // Runs while a focus call is in flight: after it was issued, before the
+    // port returns. What the call returns was decided before this runs.
+    var duringFocus: ((UInt32) async -> Void)?
 
     init(log: PickEventLog) {
         self.log = log
     }
 
     func focusWindow(windowID: UInt32, pid: pid_t) async -> Bool {
-        await raiseWindow(windowID: windowID, pid: pid) == .confirmed
+        await issueFocus(windowID: windowID, pid: pid) == .confirmed
     }
 
-    func raiseWindow(windowID: UInt32, pid: pid_t) async -> FocusRaiseResult {
+    func issueFocus(windowID: UInt32, pid: pid_t) async -> FocusRaiseResult {
         depthAtFocus.append(depthProbe?() ?? -1)
         log.add("focus:\(windowID)")
-        if let result = raiseResults[windowID] {
-            return result
-        }
-        return focusResult ? .confirmed : .notIssued
+        let result = raiseResults[windowID] ?? (focusResult ? .confirmed : .notIssued)
+        await duringFocus?(windowID)
+        return result
     }
 
     func setWindowFrame(windowID: UInt32, pid: pid_t, frame: CGRect) async -> Bool {
@@ -100,6 +102,48 @@ private final class RecordingFocusStateWriter: FocusStateWriter, @unchecked Send
         state.metadata.activeSpaceID = spaceID
         stateProvider.state = state
     }
+
+    // Mirrors StateManager.setSpaceRestoreTarget.
+    func setSpaceRestoreTarget(spaceID: UInt64, windowID: UInt32?) async -> UInt32? {
+        log.add("state.restore:\(spaceID):\(windowID ?? 0)")
+        guard let stateProvider else { return nil }
+        var state = stateProvider.state
+        let replaced = state.spaces[String(spaceID)]?.lastFocusedWindowID
+        state.spaces[String(spaceID)]?.lastFocusedWindowID = windowID
+        stateProvider.state = state
+        return replaced
+    }
+}
+
+// The waiting focus's timer: holds each retry until the test runs it.
+private final class RetryQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: [(delay: CFAbsoluteTime, retry: @Sendable () async -> Void)] = []
+    private var scheduledDelays: [CFAbsoluteTime] = []
+
+    func add(delay: CFAbsoluteTime, retry: @escaping @Sendable () async -> Void) {
+        lock.withLock {
+            waiting.append((delay, retry))
+            scheduledDelays.append(delay)
+        }
+    }
+
+    var count: Int { lock.withLock { waiting.count } }
+    // Every delay ever asked for, in order.
+    var delays: [CFAbsoluteTime] { lock.withLock { scheduledDelays } }
+
+    // Removes the oldest waiting retry and returns it with its delay.
+    func takeNext() -> (delay: CFAbsoluteTime, retry: @Sendable () async -> Void)? {
+        lock.withLock { waiting.isEmpty ? nil : waiting.removeFirst() }
+    }
+}
+
+// The waiting focus's clock: real time plus what the test adds.
+private final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var added: CFAbsoluteTime = 0
+    func advance(by seconds: CFAbsoluteTime) { lock.withLock { added += seconds } }
+    var now: CFAbsoluteTime { CFAbsoluteTimeGetCurrent() + lock.withLock { added } }
 }
 
 // BorderRendering port: which display's borders were synced, and for which
@@ -141,6 +185,8 @@ final class PickerFocusRouteTests: XCTestCase {
         let gridFocus: GridFocus
         let reconciler: GridReconciler
         let executor: CommandExecutor
+        let retries: RetryQueue
+        let clock: TestClock
         // GridFocus and GridReconciler hold their ports weakly; the harness
         // keeps them (and the config) alive for the length of the test.
         let retained: [AnyObject]
@@ -197,6 +243,10 @@ final class PickerFocusRouteTests: XCTestCase {
             makeDisplay(uuid: "DISP-RIGHT", spaceID: 20, x: 1920),
         ]
         wmState.displays[0].spaces = [10, 30]
+        // Space 30 gives focus back to 300 when it is shown.
+        var space30 = SpaceState(id: 30, uuid: "SPACE-30", type: "user", displayUUID: "DISP-LEFT")
+        space30.lastFocusedWindowID = 300
+        wmState.spaces["30"] = space30
         wmState.metadata.activeSpaceID = 10
         wmState.metadata.activeDisplayUUID = "DISP-LEFT"
         wmState.metadata.focusedWindowID = 101
@@ -278,6 +328,10 @@ final class PickerFocusRouteTests: XCTestCase {
         gridFocus.warpCursor = { point in
             log.add("warp:\(Int(point.x)),\(Int(point.y))")
         }
+        let retries = RetryQueue()
+        let clock = TestClock()
+        gridFocus.scheduleConfirmRetry = { delay, retry in retries.add(delay: delay, retry: retry) }
+        gridFocus.currentTime = { clock.now }
         await reconciler._test_setup(
             stateProvider: mockState,
             gridState: gridState,
@@ -295,6 +349,8 @@ final class PickerFocusRouteTests: XCTestCase {
             gridFocus: gridFocus,
             reconciler: reconciler,
             executor: CommandExecutor(runner: router),
+            retries: retries,
+            clock: clock,
             retained: [router, mockState, focusStateWriter, borderRenderer, gridConfig]
         )
     }
@@ -477,8 +533,9 @@ final class PickerFocusRouteTests: XCTestCase {
         XCTAssertEqual(refused.events, [], "the picker must not be told the pick was refused")
         XCTAssertTrue(result.success, "the pick must not be reported as failed: \(result.message)")
         XCTAssertNil(result.failure)
-        XCTAssertEqual(harness.log.events.filter { !$0.hasPrefix("borders:") }, ["focus:301"],
-                       "one raise, and no state or mouse until the space is showing")
+        XCTAssertEqual(harness.log.events.filter { !$0.hasPrefix("borders:") },
+                       ["state.restore:30:301", "focus:301"],
+                       "one raise, and no focus state or mouse until the space is showing")
         var focusedOnSpace30 = await harness.gridState.getFocusedWindow(spaceID: "30")
         XCTAssertEqual(focusedOnSpace30, 300, "grid focus is not committed before the switch")
         XCTAssertTrue(harness.gridFocus.hasPendingFocus(forSpace: "30"))
@@ -489,7 +546,7 @@ final class PickerFocusRouteTests: XCTestCase {
         await waitFor("the end-of-session border sync", in: harness) { events in
             events.contains { $0.hasPrefix("borders:") }
         }
-        XCTAssertEqual(harness.log.events, ["focus:301", "borders:DISP-LEFT:101"],
+        XCTAssertEqual(harness.log.events, ["state.restore:30:301", "focus:301", "borders:DISP-LEFT:101"],
                        "before the switch the borders still show the source space's focus")
 
         // macOS finishes the switch: space 30 is showing on DISP-LEFT, the app
@@ -505,6 +562,7 @@ final class PickerFocusRouteTests: XCTestCase {
             context: EventContext(source: .manual(reason: "test"))
         )
 
+        XCTAssertEqual(harness.retries.count, 0, "a confirmed focus leaves no retry behind")
         XCTAssertEqual(Array(harness.log.events.dropFirst(eventsBefore).prefix(4)), [
             "focus:301",
             "state.focused:301",
@@ -584,6 +642,251 @@ final class PickerFocusRouteTests: XCTestCase {
         XCTAssertEqual(space?.cells["left"]?.lastFocusedWid, 101)
     }
 
+    // macOS finishes the switch to space 30 on DISP-LEFT.
+    private func showSpace30(in harness: Harness) {
+        var state = harness.stateProvider.state
+        state.displays[0].currentSpaceID = 30
+        state.metadata.activeSpaceID = 30
+        harness.stateProvider.state = state
+    }
+
+    private func space30Activated(in harness: Harness) async throws {
+        try await harness.reconciler.handle(
+            .spaceActivated(spaceID: "30", displayUUID: "DISP-LEFT"),
+            context: EventContext(source: .manual(reason: "test"))
+        )
+    }
+
+    private func focusCalls(_ windowID: UInt32, in harness: Harness) -> Int {
+        harness.log.events.filter { $0 == "focus:\(windowID)" }.count
+    }
+
+    // The app does not list its window yet when the space arrives, so the
+    // confirm fails. The space must still give focus to the picked window, not
+    // to its old one (StateManager raises the space's restore target right
+    // after the space event), and the pick is committed as soon as the app
+    // lists the window.
+    func test_failed_confirm_keeps_the_pick_and_commits_when_the_app_lists_the_window() async throws {
+        let harness = await makeHarness()
+        harness.windowController.raiseResults[301] = .unconfirmed
+
+        let result = await pick(301, warpMouse: true, in: harness)
+        XCTAssertTrue(result.success, result.message)
+        XCTAssertEqual(Array(harness.log.events.prefix(2)), ["state.restore:30:301", "focus:301"],
+                       "the picked window becomes the space's restore target before the switch is issued")
+        await waitFor("the end-of-session border sync", in: harness) { events in
+            events.contains { $0.hasPrefix("borders:") }
+        }
+
+        showSpace30(in: harness)
+        try await space30Activated(in: harness)
+
+        XCTAssertEqual(focusCalls(301, in: harness), 2, "the confirm raised once")
+        XCTAssertFalse(harness.log.events.contains { $0.hasPrefix("state.focused:") },
+                       "a confirm that failed commits nothing")
+        XCTAssertEqual(harness.stateProvider.state.spaces["30"]?.lastFocusedWindowID, 301,
+                       "the space must restore the picked window, not its old one")
+        XCTAssertTrue(harness.gridFocus.hasPendingFocus(forSpace: "30"), "the pick is still waiting")
+        XCTAssertEqual(harness.retries.count, 1, "exactly one retry is scheduled")
+
+        // A moment later the app lists the window.
+        harness.windowController.raiseResults[301] = nil
+        let retry = try XCTUnwrap(harness.retries.takeNext())
+        harness.clock.advance(by: retry.delay)
+        let eventsBefore = harness.log.events.count
+        await retry.retry()
+
+        XCTAssertEqual(Array(harness.log.events.dropFirst(eventsBefore).prefix(4)), [
+            "focus:301",
+            "state.focused:301",
+            "borders:DISP-LEFT:301",
+            "warp:480,540",
+        ])
+        let focusedOnSpace30 = await harness.gridState.getFocusedWindow(spaceID: "30")
+        XCTAssertEqual(focusedOnSpace30, 301)
+        XCTAssertFalse(harness.gridFocus.hasPendingFocus(forSpace: "30"))
+        XCTAssertEqual(harness.retries.count, 0, "a committed pick schedules nothing more")
+        XCTAssertEqual(harness.reconciler._test_suppressionDepth, 0)
+    }
+
+    // The app never lists the window: the retries end inside the limit and the
+    // waiting focus is dropped. Nothing polls after that.
+    func test_confirm_retries_end_at_the_limit() async throws {
+        let harness = await makeHarness()
+        harness.windowController.raiseResults[301] = .unconfirmed
+        _ = await pick(301, warpMouse: false, in: harness)
+        showSpace30(in: harness)
+        try await space30Activated(in: harness)
+        XCTAssertEqual(harness.retries.count, 1)
+
+        var rounds = 0
+        while let retry = harness.retries.takeNext() {
+            rounds += 1
+            if rounds > 50 {
+                XCTFail("the confirm keeps retrying")
+                break
+            }
+            harness.clock.advance(by: retry.delay)
+            await retry.retry()
+            XCTAssertLessThanOrEqual(harness.retries.count, 1, "never more than one retry waiting")
+        }
+
+        XCTAssertGreaterThan(rounds, 1, "the confirm is retried more than once")
+        XCTAssertLessThanOrEqual(harness.retries.delays.reduce(0, +), GridFocus.pendingSpaceFocusTimeout,
+                                 "every retry falls inside the limit")
+        XCTAssertEqual(focusCalls(301, in: harness), 2 + rounds, "one raise per try, none after the last")
+        XCTAssertFalse(harness.gridFocus.hasPendingFocus(forSpace: "30"), "the waiting focus is dropped at the limit")
+        XCTAssertFalse(harness.log.events.contains { $0.hasPrefix("state.focused:") })
+
+        // A later visit to the space raises nothing.
+        harness.windowController.raiseResults[301] = nil
+        try await space30Activated(in: harness)
+        XCTAssertEqual(focusCalls(301, in: harness), 2 + rounds)
+    }
+
+    // No gap between the switch and the waiting entry: the entry is there
+    // while the raise is in flight, so a space that arrives that early still
+    // commits the pick.
+    func test_space_arriving_while_the_switch_is_issued_commits_the_pick() async {
+        let harness = await makeHarness()
+        harness.windowController.raiseResults[301] = .unconfirmed
+        let armedDuringRaise = PickEventLog()
+        harness.windowController.duringFocus = { [harness] windowID in
+            guard windowID == 301, armedDuringRaise.events.isEmpty else { return }
+            armedDuringRaise.add("armed:\(harness.gridFocus.hasPendingFocus(forSpace: "30"))")
+            // The space is showing before the raise has returned.
+            self.showSpace30(in: harness)
+            harness.windowController.raiseResults[301] = nil
+            try? await self.space30Activated(in: harness)
+        }
+
+        let result = await pick(301, warpMouse: true, in: harness)
+
+        XCTAssertEqual(armedDuringRaise.events, ["armed:true"],
+                       "the waiting entry must exist before the raise is issued")
+        XCTAssertTrue(result.success, result.message)
+        XCTAssertTrue(harness.log.events.contains("state.focused:301"), "events: \(harness.log.events)")
+        XCTAssertTrue(harness.log.events.contains("warp:480,540"))
+        let focusedOnSpace30 = await harness.gridState.getFocusedWindow(spaceID: "30")
+        XCTAssertEqual(focusedOnSpace30, 301, "the pick is committed although the space came early")
+        XCTAssertFalse(harness.gridFocus.hasPendingFocus(forSpace: "30"))
+        XCTAssertEqual(harness.retries.count, 0)
+    }
+
+    // Nothing was issued for a window on a space that is not showing: the
+    // entry armed before the raise is taken back, and so is the restore
+    // target. A later visit to that space raises nothing and restores its own
+    // window.
+    func test_nothing_issued_takes_the_waiting_entry_and_the_restore_target_back() async throws {
+        let harness = await makeHarness()
+        harness.windowController.raiseResults[301] = .notIssued
+
+        let result = await pick(301, warpMouse: true, in: harness)
+
+        XCTAssertEqual(result.failure, .refused)
+        XCTAssertEqual(harness.log.events.filter { !$0.hasPrefix("borders:") },
+                       ["state.restore:30:301", "focus:301", "state.restore:30:300"])
+        XCTAssertEqual(harness.stateProvider.state.spaces["30"]?.lastFocusedWindowID, 300)
+        XCTAssertFalse(harness.gridFocus.hasPendingFocus(forSpace: "30"))
+
+        harness.windowController.raiseResults[301] = nil
+        showSpace30(in: harness)
+        try await space30Activated(in: harness)
+        XCTAssertEqual(focusCalls(301, in: harness), 1, "a pick that issued nothing must not be confirmed later")
+    }
+
+    // A newer focus command arrives after the confirm has started and before
+    // it raises: the confirm raises nothing and commits nothing.
+    func test_newer_focus_command_before_the_confirms_raise_wins() async throws {
+        let harness = await makeHarness()
+        harness.windowController.raiseResults[301] = .unconfirmed
+        _ = await pick(301, warpMouse: true, in: harness)
+        showSpace30(in: harness)
+        harness.windowController.raiseResults[301] = nil
+
+        // Let the picker session's detached border sync finish first: it reads
+        // the state too, and must not be the reader the hook below catches.
+        await waitFor("the end-of-session border sync", in: harness) { events in
+            events.contains { $0.hasPrefix("borders:") }
+        }
+
+        // The confirm reads the state before it raises; the newer command runs
+        // to its end at that point.
+        let executor = harness.executor
+        let gridFocus = harness.gridFocus
+        let hook = PickEventLog()
+        harness.stateProvider.onNextGetState = {
+            // The confirm has taken the waiting entry: it is under way.
+            hook.add("confirm under way:\(!gridFocus.hasPendingFocus(forSpace: "30"))")
+            _ = await executor.submit("@focus window 102")
+        }
+        try await space30Activated(in: harness)
+
+        XCTAssertEqual(hook.events, ["confirm under way:true"],
+                       "the newer command must run while the confirm is under way")
+        XCTAssertTrue(harness.log.events.contains("state.focused:102"))
+        XCTAssertEqual(focusCalls(301, in: harness), 1, "a confirm that lost must not raise")
+        XCTAssertFalse(harness.log.events.contains("state.focused:301"))
+        XCTAssertFalse(harness.log.events.contains { $0.hasPrefix("warp:") })
+        XCTAssertEqual(harness.stateProvider.state.metadata.focusedWindowID, 102)
+        let focusedOnSpace30 = await harness.gridState.getFocusedWindow(spaceID: "30")
+        XCTAssertEqual(focusedOnSpace30, 300)
+        XCTAssertFalse(harness.gridFocus.hasPendingFocus(forSpace: "30"))
+        XCTAssertEqual(harness.retries.count, 0, "a confirm that lost is not retried")
+    }
+
+    // A newer focus command arrives while the confirm's raise is in flight:
+    // the raise is out, but the confirm commits nothing over the newer focus.
+    func test_newer_focus_command_during_the_confirms_raise_wins() async throws {
+        let harness = await makeHarness()
+        harness.windowController.raiseResults[301] = .unconfirmed
+        _ = await pick(301, warpMouse: true, in: harness)
+        showSpace30(in: harness)
+        harness.windowController.raiseResults[301] = nil
+
+        let executor = harness.executor
+        let ran = PickEventLog()
+        harness.windowController.duringFocus = { windowID in
+            guard windowID == 301, ran.events.isEmpty else { return }
+            ran.add("newer command")
+            _ = await executor.submit("@focus window 102")
+        }
+        try await space30Activated(in: harness)
+
+        XCTAssertEqual(ran.events, ["newer command"])
+        XCTAssertEqual(focusCalls(301, in: harness), 2)
+        XCTAssertFalse(harness.log.events.contains("state.focused:301"),
+                       "the confirm must not commit over a newer focus: \(harness.log.events)")
+        XCTAssertFalse(harness.log.events.contains { $0.hasPrefix("warp:") })
+        XCTAssertEqual(harness.stateProvider.state.metadata.focusedWindowID, 102)
+        let focusedOnSpace30 = await harness.gridState.getFocusedWindow(spaceID: "30")
+        XCTAssertEqual(focusedOnSpace30, 300)
+        let focusedOnSpace10 = await harness.gridState.getFocusedWindow(spaceID: "10")
+        XCTAssertEqual(focusedOnSpace10, 102)
+        XCTAssertFalse(harness.gridFocus.hasPendingFocus(forSpace: "30"))
+        XCTAssertEqual(harness.retries.count, 0, "a confirm that lost is not retried")
+    }
+
+    // A newer focus command also wins over a confirm that waits for its retry.
+    func test_newer_focus_command_cancels_a_waiting_retry() async throws {
+        let harness = await makeHarness()
+        harness.windowController.raiseResults[301] = .unconfirmed
+        _ = await pick(301, warpMouse: true, in: harness)
+        showSpace30(in: harness)
+        try await space30Activated(in: harness)
+        let retry = try XCTUnwrap(harness.retries.takeNext())
+
+        let newer = await harness.executor.submit("@focus window 102")
+        XCTAssertTrue(newer.success, newer.message)
+        harness.windowController.raiseResults[301] = nil
+        harness.clock.advance(by: retry.delay)
+        await retry.retry()
+
+        XCTAssertEqual(focusCalls(301, in: harness), 2, "the retry must not raise after a newer focus")
+        XCTAssertFalse(harness.log.events.contains("state.focused:301"))
+        XCTAssertEqual(harness.retries.count, 0)
+    }
+
     // The picker asks for the focus as an ordinary command, and a picker with
     // no command path refuses loudly instead of focusing behind the grid's back.
     func test_pick_is_submitted_as_a_focus_command() async {
@@ -621,6 +924,10 @@ final class PickerManagerRestoreTests: XCTestCase {
         init(log: RestoreLog) { self.log = log }
         func setFocusedWindow(_ windowID: UInt32) async { log.add("state.focused:\(windowID)") }
         func overrideActiveSpace(_ spaceID: UInt64) async { log.add("state.space:\(spaceID)") }
+        func setSpaceRestoreTarget(spaceID: UInt64, windowID: UInt32?) async -> UInt32? {
+            log.add("state.restore:\(spaceID):\(windowID ?? 0)")
+            return nil
+        }
     }
 
     private var scratchDir: URL!
@@ -822,5 +1129,34 @@ final class PickerManagerRestoreTests: XCTestCase {
         state.windows["0"] = zero
         state.metadata.focusedWindowID = 0
         XCTAssertNil(PickerPreviousWindow.focused(in: state))
+    }
+}
+
+// The real StateManager behind the FocusStateWriter port: the restore target
+// is the window restoreFocusForSpace raises when the space is next shown.
+final class SpaceRestoreTargetTests: XCTestCase {
+
+    func test_restore_target_replaces_the_space_last_focused_window() async {
+        let previous = await StateManager.shared.getState()
+        var state = WindowManagerState()
+        var space = SpaceState(id: 30, uuid: "SPACE-30", type: "user", displayUUID: "DISP-LEFT")
+        space.lastFocusedWindowID = 300
+        state.spaces["30"] = space
+        await StateManager.shared._test_setState(state)
+
+        let replaced = await StateManager.shared.setSpaceRestoreTarget(spaceID: 30, windowID: 301)
+        let afterSet = await StateManager.shared.getState().spaces["30"]?.lastFocusedWindowID
+        let replacedAgain = await StateManager.shared.setSpaceRestoreTarget(spaceID: 30, windowID: replaced)
+        let afterPutBack = await StateManager.shared.getState().spaces["30"]?.lastFocusedWindowID
+        let unknownSpace = await StateManager.shared.setSpaceRestoreTarget(spaceID: 99, windowID: 301)
+
+        // Restore before asserting (never an un-awaited Task in defer).
+        await StateManager.shared._test_setState(previous)
+
+        XCTAssertEqual(replaced, 300)
+        XCTAssertEqual(afterSet, 301)
+        XCTAssertEqual(replacedAgain, 301)
+        XCTAssertEqual(afterPutBack, 300)
+        XCTAssertNil(unknownSpace)
     }
 }

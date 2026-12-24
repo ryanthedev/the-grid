@@ -753,11 +753,11 @@ return true
     /// Focus a window by raising it and activating its app
     /// Uses yabai-style event synthesis for reliable same-app window focus
     func focusWindow(pid: pid_t, windowID: UInt32) -> Bool {
-        return raiseWindow(pid: pid, windowID: windowID) == .confirmed
+        return issueFocus(pid: pid, windowID: windowID) == .confirmed
     }
 
     /// focusWindow, reporting what was issued rather than only success (#55).
-    func raiseWindow(pid: pid_t, windowID: UInt32) -> FocusRaiseResult {
+    func issueFocus(pid: pid_t, windowID: UInt32) -> FocusRaiseResult {
         JSONLogger.shared.log("ax.focus", data: ["pid": pid, "wid": windowID])
 
         let seq = FocusRequestSequence.next()
@@ -886,8 +886,8 @@ extension WindowManipulator: WindowController {
     }
 
     // The same request, reporting what was issued (#55).
-    func raiseWindow(windowID: UInt32, pid: pid_t) async -> FocusRaiseResult {
-        return raiseWindow(pid: pid, windowID: windowID)
+    func issueFocus(windowID: UInt32, pid: pid_t) async -> FocusRaiseResult {
+        return issueFocus(pid: pid, windowID: windowID)
     }
 
     // Set window frame via the WindowController port.

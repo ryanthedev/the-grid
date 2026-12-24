@@ -268,6 +268,16 @@ actor StateManager: StateEventHandler, StateProvider, ObserveFreshnessProviding 
         state.metadata.activeSpaceID = spaceID
     }
 
+    /// Set the window restoreFocusForSpace raises when spaceID is next shown.
+    /// Returns the window it replaced.
+    @discardableResult
+    func setSpaceRestoreTarget(spaceID: UInt64, windowID: UInt32?) -> UInt32? {
+        let spaceKey = String(spaceID)
+        guard let space = state.spaces[spaceKey] else { return nil }
+        state.spaces[spaceKey]?.lastFocusedWindowID = windowID
+        return space.lastFocusedWindowID
+    }
+
     // _test_setState: overwrite the entire state snapshot.
     // Used only in tests to inject a controlled WindowManagerState without
     // triggering real AX/SkyLight queries.

@@ -33,7 +33,21 @@ final class MockStateProvider: StateProvider, @unchecked Sendable {
         self._state = state
     }
 
+    // Runs once, inside the next getState() call, before it returns. Lets a
+    // test act at a point where production code is suspended reading state.
+    var onNextGetState: (@Sendable () async -> Void)? {
+        get { lock.withLock { _onNextGetState } }
+        set { lock.withLock { _onNextGetState = newValue } }
+    }
+    private var _onNextGetState: (@Sendable () async -> Void)?
+
     func getState() async -> WindowManagerState {
+        let hook: (@Sendable () async -> Void)? = lock.withLock {
+            let hook = _onNextGetState
+            _onNextGetState = nil
+            return hook
+        }
+        await hook?()
         return lock.withLock { _state }
     }
 

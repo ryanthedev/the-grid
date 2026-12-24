@@ -20,7 +20,7 @@ protocol WindowController: AnyObject, Sendable {
     // The same focus request, reporting what was issued: confirmed, issued but
     // not confirmable by accessibility, or nothing issued (#55). `.confirmed`
     // is exactly the case focusWindow reports as true.
-    func raiseWindow(windowID: UInt32, pid: pid_t) async -> FocusRaiseResult
+    func issueFocus(windowID: UInt32, pid: pid_t) async -> FocusRaiseResult
 
     // Set a window's frame via AX API.
     // Returns true if the frame was applied successfully.

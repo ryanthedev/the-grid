@@ -29,7 +29,7 @@ final class MockWindowController: WindowController, @unchecked Sendable {
 
     // The three-way form of the same request: recorded as the same call, and
     // a false focusResult means nothing was issued.
-    func raiseWindow(windowID: UInt32, pid: pid_t) async -> FocusRaiseResult {
+    func issueFocus(windowID: UInt32, pid: pid_t) async -> FocusRaiseResult {
         calls.append(.focusWindow(windowID: windowID, pid: pid))
         return focusResult ? .confirmed : .notIssued
     }

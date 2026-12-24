@@ -241,8 +241,13 @@ class GridCommandRouter {
             }
         } catch {
             jlog("cmd.err", data: ["domain": parsed.domain, "action": parsed.action, "err": "\(error)"])
-            if case GridFocusError.focusUnconfirmed = error {
+            switch error {
+            case GridFocusError.focusUnconfirmed, GridFocusError.focusSuperseded:
+                // Something acted on the window server -- this focus, or a
+                // newer one that replaced it. Not a refusal to put back.
                 return .unconfirmed(error.localizedDescription)
+            default:
+                break
             }
             return .error(error.localizedDescription)
         }

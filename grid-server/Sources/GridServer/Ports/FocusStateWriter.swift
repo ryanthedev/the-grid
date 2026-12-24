@@ -21,6 +21,12 @@ protocol FocusStateWriter: AnyObject, Sendable {
     // Mark spaceID as the active space. Used when focus moves to another
     // display: macOS still reports the source display's space as active.
     func overrideActiveSpace(_ spaceID: UInt64) async
+
+    // Make windowID the window that spaceID gives focus back to when it is
+    // next shown (nil: none). Returns the window it replaced, so a caller
+    // whose focus request issued nothing can put that one back.
+    @discardableResult
+    func setSpaceRestoreTarget(spaceID: UInt64, windowID: UInt32?) async -> UInt32?
 }
 
 extension StateManager: FocusStateWriter {}

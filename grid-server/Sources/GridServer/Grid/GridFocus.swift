@@ -29,6 +29,9 @@ enum GridFocusError: Error, LocalizedError {
     // The front-process switch or the raise was issued, but accessibility could
     // not confirm the window took focus. Unlike focusFailed, something happened.
     case focusUnconfirmed(UInt32)
+    // A newer focus request was made while this one was under way. This one
+    // stopped without committing anything; the newer one decides the focus.
+    case focusSuperseded(UInt32)
 
     var errorDescription: String? {
         switch self {
@@ -46,6 +49,7 @@ enum GridFocusError: Error, LocalizedError {
         case .noCellsOnAdjacentDisplay: return "no cells on adjacent display"
         case .windowNotFocusable(let id, let reason): return "window \(id) is \(reason)"
         case .focusUnconfirmed(let id): return "focus of window \(id) was issued but could not be confirmed"
+        case .focusSuperseded(let id): return "focus of window \(id) was replaced by a newer focus request"
         }
     }
 }
@@ -68,6 +72,10 @@ struct PendingSpaceFocus: Equatable, Sendable {
     let spaceID: String
     let warpMouse: Bool
     let createdAt: CFAbsoluteTime
+    // The focus request that armed it. A newer request makes it void.
+    let request: UInt64
+    // How long to wait before the next try when a confirm fails.
+    var retryDelay: CFAbsoluteTime
 }
 
 // MARK: - GridFocus
@@ -91,21 +99,42 @@ class GridFocus {
         CGWarpMouseCursorPosition(point)
     }
 
+    // The clock and the timer of the waiting focus (see confirmPendingFocus).
+    // Properties so tests can set the time and run a retry when they choose.
+    var currentTime: @Sendable () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() }
+    var scheduleConfirmRetry: @Sendable (
+        _ delay: CFAbsoluteTime,
+        _ retry: @escaping @Sendable () async -> Void
+    ) -> Void = { delay, retry in
+        Task {
+            try? await Task.sleep(for: .seconds(delay))
+            await retry()
+        }
+    }
+
     // Tracks recent focus attempts to detect ping-pong loops across repeated
     // focusWindowByID calls. Actor-isolated (#35): GridFocus is a plain class
     // invoked concurrently from the command path, the reconciler event path,
     // and the 300ms sweep — a bare struct field raced its backing Array.
     private let focusLoopActor = FocusLoopActor()
 
-    // The focus waiting for a space switch, if any (see focusWindow). Locked:
-    // written on the command path, read on the reconciler's event path.
+    // The focus waiting for a space switch, if any (see focusWindow), and the
+    // number of the newest focus request. Locked: written on the command path,
+    // read on the reconciler's event path and by the confirm retries.
     private let pendingLock = NSLock()
     private var pendingSpaceFocus: PendingSpaceFocus?
+    private var newestFocusRequest: UInt64 = 0
 
     // How long a space switch may take before the pending focus is dropped. A
     // switch that never comes must not let a much later, unrelated switch to
     // that space pull focus to the window.
     static let pendingSpaceFocusTimeout: CFAbsoluteTime = 5.0
+
+    // Wait before the first retry of a confirm that failed with the space
+    // showing (the app does not list its window yet). Doubles on every retry,
+    // and no retry is scheduled past pendingSpaceFocusTimeout, so there are
+    // at most five.
+    static let pendingConfirmFirstRetryDelay: CFAbsoluteTime = 0.1
 
     init() {}
 
@@ -480,6 +509,18 @@ class GridFocus {
     //   - throws focusUnconfirmed: a raise was issued on a showing space but
     //     could not be confirmed. Nothing is committed; state follows the OS.
     func focusWindow(_ windowID: UInt32, opts: MoveFocusOpts) async throws -> WindowFocusResult {
+        try await focusNamedWindow(windowID, opts: opts, confirming: nil)
+    }
+
+    // The body of focusWindow. `confirming` is the waiting focus this call
+    // confirms (see confirmPendingFocus), nil for a new request. A confirm
+    // runs under the request that armed it, so a newer focus request stops it
+    // before the raise and before the commit; it never waits again itself.
+    private func focusNamedWindow(
+        _ windowID: UInt32,
+        opts: MoveFocusOpts,
+        confirming: PendingSpaceFocus?
+    ) async throws -> WindowFocusResult {
         guard let gridState = gridState,
               let stateProvider = stateProvider else {
             throw GridFocusError.windowNotFound(windowID)
@@ -507,25 +548,68 @@ class GridFocus {
             wmState.displays.first { String($0.currentSpaceID) == spaceID }
         }
 
-        let actual: UInt32
-        do {
-            actual = try await focusWindowByID(windowID)
-        } catch GridFocusError.focusUnconfirmed {
-            // On a space that is not showing, "could not confirm" is expected:
-            // the app may not list the window until its space is showing. The
-            // switch was issued and macOS is on its way there, so wait for the
-            // space instead of failing the request or committing state blind.
-            guard let targetSpaceID, targetDisplay == nil else {
-                throw GridFocusError.focusUnconfirmed(windowID)
-            }
-            setPendingSpaceFocus(PendingSpaceFocus(
+        let request = confirming?.request ?? beginFocusRequest()
+
+        // A new request for a window on a space that is not showing may have
+        // to wait for that space. Everything the wait needs is in place BEFORE
+        // the raise is issued, because the space can arrive while the raise is
+        // still in flight:
+        //   - the waiting entry, so that space's event finds it;
+        //   - the window as the restore target of its space. StateManager
+        //     raises a space's restore target right after the space event, and
+        //     that must be the picked window, not the one the space had before.
+        // Both are taken back below when nothing was issued.
+        var waitingSpaceID: String?
+        var replacedRestoreTarget: (spaceID: UInt64, windowID: UInt32?)?
+        if confirming == nil, let targetSpaceID, targetDisplay == nil {
+            waitingSpaceID = targetSpaceID
+            armPendingSpaceFocus(PendingSpaceFocus(
                 windowID: windowID,
                 spaceID: targetSpaceID,
                 warpMouse: opts.warpMouse,
-                createdAt: CFAbsoluteTimeGetCurrent()
+                createdAt: currentTime(),
+                request: request,
+                retryDelay: GridFocus.pendingConfirmFirstRetryDelay
             ))
-            jlog("focus.window.pending", data: ["wid": Int(windowID), "space": targetSpaceID])
-            return .awaitingSpaceSwitch(spaceID: targetSpaceID)
+            if let spaceNumber = UInt64(targetSpaceID), let focusStateWriter {
+                let replaced = await focusStateWriter.setSpaceRestoreTarget(spaceID: spaceNumber, windowID: windowID)
+                replacedRestoreTarget = (spaceNumber, replaced)
+            }
+        }
+
+        let actual: UInt32
+        do {
+            actual = try await focusWindowByID(windowID, request: request)
+        } catch {
+            guard let waitingSpaceID else { throw error }
+            switch error {
+            case GridFocusError.focusUnconfirmed:
+                // On a space that is not showing, "could not confirm" is
+                // expected: the app may not list the window until its space is
+                // showing. The switch was issued and macOS is on its way
+                // there, so the entry stays armed (or its space has already
+                // arrived and taken it) instead of failing the request or
+                // committing state blind.
+                jlog("focus.window.pending", data: ["wid": Int(windowID), "space": waitingSpaceID])
+                return .awaitingSpaceSwitch(spaceID: waitingSpaceID)
+            case GridFocusError.focusFailed, GridFocusError.windowNotFound:
+                // Nothing was issued: no switch is coming, so nothing waits
+                // and the space keeps the restore target it had.
+                cancelFocusRequest(request)
+                if let replacedRestoreTarget {
+                    await focusStateWriter?.setSpaceRestoreTarget(
+                        spaceID: replacedRestoreTarget.spaceID,
+                        windowID: replacedRestoreTarget.windowID
+                    )
+                }
+            default:
+                break
+            }
+            throw error
+        }
+        if let waitingSpaceID {
+            // Confirmed at once: nothing to wait for.
+            _ = takePendingSpaceFocus(forSpace: waitingSpaceID, request: request)
         }
         guard actual == windowID else {
             // The OS keeps handing focus to another window; state follows the
@@ -571,15 +655,41 @@ class GridFocus {
     // borders and mouse. Does nothing when no focus waits for this space, or
     // when it waited too long.
     //
-    // Returns true when the waiting focus was confirmed.
+    // A confirm that fails (the app does not list the window yet) keeps the
+    // focus waiting and tries again after a short, doubling delay, until it
+    // succeeds, a newer focus request replaces it, or the limit is reached.
+    //
+    // A newer focus request wins over a confirm that is under way: the
+    // confirm runs under the number of the request that armed it, and
+    // focusWindowByID checks that number before the raise and again before
+    // the commit.
+    //
+    // Returns true when the waiting focus was confirmed by this call.
     @discardableResult
     func confirmPendingFocus(
         spaceID: String,
-        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+        now: CFAbsoluteTime? = nil
     ) async -> Bool {
         guard let pending = takePendingSpaceFocus(forSpace: spaceID) else { return false }
+        return await confirm(pending, now: now ?? currentTime())
+    }
+
+    // One try at confirming a waiting focus that the caller took out of
+    // pendingSpaceFocus.
+    private func confirm(_ pending: PendingSpaceFocus, now: CFAbsoluteTime) async -> Bool {
+        let spaceID = pending.spaceID
         guard now - pending.createdAt <= GridFocus.pendingSpaceFocusTimeout else {
             jlog("focus.window.pending.expired", data: ["wid": Int(pending.windowID), "space": spaceID])
+            return false
+        }
+
+        // Only while the space is showing: a retry must not pull the user back
+        // to a space they have left since. The focus keeps waiting for the
+        // space's next event instead.
+        let wmState = await stateProvider?.getState()
+        let showing = wmState?.displays.contains { String($0.currentSpaceID) == spaceID } ?? false
+        guard showing else {
+            armPendingSpaceFocus(pending)
             return false
         }
 
@@ -588,10 +698,10 @@ class GridFocus {
             let result: WindowFocusResult
             if let gridReconciler {
                 result = try await gridReconciler.executeAction(label: "focus.window.confirm") {
-                    try await focusWindow(pending.windowID, opts: opts)
+                    try await focusNamedWindow(pending.windowID, opts: opts, confirming: pending)
                 }
             } else {
-                result = try await focusWindow(pending.windowID, opts: opts)
+                result = try await focusNamedWindow(pending.windowID, opts: opts, confirming: pending)
             }
             jlog("focus.window.confirmed", data: [
                 "wid": Int(pending.windowID),
@@ -599,17 +709,54 @@ class GridFocus {
                 "ok": result == .focused,
             ])
             return result == .focused
+        } catch GridFocusError.focusSuperseded {
+            // A newer focus request decides the focus. Nothing was committed
+            // and nothing is retried.
+            jlog("focus.window.confirmed", data: [
+                "wid": Int(pending.windowID),
+                "space": spaceID,
+                "ok": false,
+                "superseded": true,
+            ])
+            return false
         } catch {
-            // Not confirmed even with the space showing. Nothing was committed;
-            // the grid follows whatever the OS focused, through focus events.
+            // Not confirmed even with the space showing. Nothing was committed.
+            let retrying = retryConfirm(of: pending)
             jlog("warn.focus", data: [
                 "reason": "pending_confirm_failed",
                 "wid": Int(pending.windowID),
                 "space": spaceID,
                 "err": error.localizedDescription,
+                "retry": retrying,
             ])
             return false
         }
+    }
+
+    // Put a focus whose confirm failed back to waiting and schedule the next
+    // try. Returns false, and drops the focus, when the next try would fall
+    // past the limit or a newer focus request has replaced this one.
+    private func retryConfirm(of pending: PendingSpaceFocus) -> Bool {
+        let delay = pending.retryDelay
+        guard currentTime() + delay - pending.createdAt <= GridFocus.pendingSpaceFocusTimeout else {
+            jlog("focus.window.pending.expired", data: ["wid": Int(pending.windowID), "space": pending.spaceID])
+            return false
+        }
+        var next = pending
+        next.retryDelay = delay * 2
+        guard armPendingSpaceFocus(next) else { return false }
+        let spaceID = pending.spaceID
+        let request = pending.request
+        scheduleConfirmRetry(delay) { [weak self] in
+            // Gone when a space event confirmed it meanwhile, or a newer focus
+            // request replaced it.
+            guard let self,
+                  let waiting = self.takePendingSpaceFocus(forSpace: spaceID, request: request) else {
+                return
+            }
+            _ = await self.confirm(waiting, now: self.currentTime())
+        }
+        return true
     }
 
     // Whether a focus is waiting for this space. Lets the reconciler skip the
@@ -618,13 +765,47 @@ class GridFocus {
         pendingLock.withLock { pendingSpaceFocus?.spaceID == spaceID }
     }
 
-    private func setPendingSpaceFocus(_ pending: PendingSpaceFocus?) {
-        pendingLock.withLock { pendingSpaceFocus = pending }
+    // Start a new focus request. It replaces a focus still waiting for a
+    // space switch and makes every older request void.
+    private func beginFocusRequest() -> UInt64 {
+        pendingLock.withLock {
+            newestFocusRequest += 1
+            pendingSpaceFocus = nil
+            return newestFocusRequest
+        }
     }
 
-    private func takePendingSpaceFocus(forSpace spaceID: String) -> PendingSpaceFocus? {
+    private func isNewestFocusRequest(_ request: UInt64) -> Bool {
+        pendingLock.withLock { newestFocusRequest == request }
+    }
+
+    // Take a request back that issued nothing: nothing waits for it, and a
+    // confirm of it that is already under way neither commits nor retries.
+    private func cancelFocusRequest(_ request: UInt64) {
+        pendingLock.withLock {
+            guard newestFocusRequest == request else { return }
+            newestFocusRequest += 1
+            pendingSpaceFocus = nil
+        }
+    }
+
+    // Store a waiting focus, unless a newer request has replaced the one that
+    // armed it. Returns whether it was stored.
+    @discardableResult
+    private func armPendingSpaceFocus(_ pending: PendingSpaceFocus) -> Bool {
+        pendingLock.withLock {
+            guard newestFocusRequest == pending.request else { return false }
+            pendingSpaceFocus = pending
+            return true
+        }
+    }
+
+    // Remove and return the focus waiting for spaceID; with `request`, only
+    // when that request armed it.
+    private func takePendingSpaceFocus(forSpace spaceID: String, request: UInt64? = nil) -> PendingSpaceFocus? {
         pendingLock.withLock {
             guard let pending = pendingSpaceFocus, pending.spaceID == spaceID else { return nil }
+            if let request, pending.request != request { return nil }
             pendingSpaceFocus = nil
             return pending
         }
@@ -749,10 +930,16 @@ class GridFocus {
     // (WindowManipulator's steal check, FocusStealPolicy) -- this method must
     // not raise a second time (#7).
     //
+    // `request` is the focus request this call belongs to; without one the
+    // call starts its own. A call that was handed a request (focusWindow and
+    // the confirm of a waiting focus) throws focusSuperseded when a newer
+    // request exists -- checked before the raise, so it raises nothing, and
+    // again before the focus is recorded, so it commits nothing.
+    //
     // Returns the requested ID, or the window the OS keeps focusing instead
     // when the loop detector trips on a sustained re-steal.
     @discardableResult
-    func focusWindowByID(_ windowID: UInt32) async throws -> UInt32 {
+    func focusWindowByID(_ windowID: UInt32, request givenRequest: UInt64? = nil) async throws -> UInt32 {
         guard let stateProvider = stateProvider,
               let windowController = windowController else {
             throw GridFocusError.windowNotFound(windowID)
@@ -764,8 +951,12 @@ class GridFocus {
             throw GridFocusError.windowNotFound(windowID)
         }
 
-        // A newer focus request replaces one still waiting for a space switch.
-        setPendingSpaceFocus(nil)
+        // A new focus request replaces one still waiting for a space switch.
+        let request = givenRequest ?? beginFocusRequest()
+        let supersedable = givenRequest != nil
+        if supersedable, !isNewestFocusRequest(request) {
+            throw GridFocusError.focusSuperseded(windowID)
+        }
 
         // Own-process windows (notification panel): use NSWindow on MainActor
         // AX calls on own-process execute in-place, crashing AppKit's main-thread assertion.
@@ -783,7 +974,7 @@ class GridFocus {
         // Attempt 1: AX focus.
         // #21: success now reflects the real AX/CG result. A false result means
         // focus genuinely did not move — propagate it instead of pretending.
-        switch await windowController.raiseWindow(windowID: windowID, pid: windowState.pid) {
+        switch await windowController.issueFocus(windowID: windowID, pid: windowState.pid) {
         case .confirmed:
             break
         case .unconfirmed:
@@ -792,6 +983,12 @@ class GridFocus {
         case .notIssued:
             jlog("warn.focus", data: ["reason": "focus_returned_false", "wid": Int(windowID)])
             throw GridFocusError.focusFailed(windowID)
+        }
+
+        // A newer focus request was made while the raise was out: it decides
+        // the focus, and this one must not record itself over it.
+        if supersedable, !isNewestFocusRequest(request) {
+            throw GridFocusError.focusSuperseded(windowID)
         }
 
         // #7: a successful port call is authoritative for the requested window —
