@@ -34,15 +34,19 @@ class PickerManager {
     private var previousWindowPID: pid_t?
     private var windowManipulator: WindowManipulator?
     private var gridReconciler: GridReconciler?
-    private var gridState: GridState?
-    // Needed so the picker records its own focus in StateManager metadata.
-    // It used to get that for free from the .appActivated event StateManager
-    // applied unconditionally -- but the picker suppresses reconciliation for
-    // exactly that event, and an action path must not depend on an OS
-    // notification that structurally may not fire (focusing a window that is
-    // already its app's focused window changes nothing for AX to report).
+    // Needed so a cancel records the restored focus in StateManager metadata:
+    // the picker suppresses reconciliation for exactly the .appActivated event
+    // that would otherwise report it, and that event may not fire at all.
     private var stateManager: StateManager?
     private var isHandlingResult: Bool = false
+
+    // The serial command path. A chosen window is focused by submitting
+    // `@focus window` here (see PickerFocusRoute), never by raising it directly.
+    private var commandExecutor: CommandExecutor?
+
+    // Whether focusing a chosen window also moves the mouse to it. Set by each
+    // show() from the caller's --mouse flag, like the other focus commands.
+    private var warpMouseOnFocus: Bool = false
 
     // Optional callback invoked when a launch-type action is selected
     // Set by GridCommandRouter before show(), cleared in hide()
@@ -58,7 +62,7 @@ class PickerManager {
     }
 
     /// Configure with grid config and window manipulator (called after server startup)
-    func configure(with config: GridConfig, windowManipulator: WindowManipulator? = nil, gridReconciler: GridReconciler? = nil, gridState: GridState? = nil, stateManager: StateManager? = nil) {
+    func configure(with config: GridConfig, windowManipulator: WindowManipulator? = nil, gridReconciler: GridReconciler? = nil, stateManager: StateManager? = nil) {
         dispatchPrecondition(condition: .onQueue(.main))
         self.gridConfig = config
         if let wm = windowManipulator {
@@ -67,12 +71,15 @@ class PickerManager {
         if let gr = gridReconciler {
             self.gridReconciler = gr
         }
-        if let gs = gridState {
-            self.gridState = gs
-        }
         if let sm = stateManager {
             self.stateManager = sm
         }
+    }
+
+    /// Wire the serial command path (created after configure, like BFDManager's).
+    func setCommandExecutor(_ executor: CommandExecutor) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        self.commandExecutor = executor
     }
 
     // MARK: - Focus Restoration
@@ -100,7 +107,7 @@ class PickerManager {
             return
         }
         if wm.focusWindow(pid: pid, windowID: wid) {
-            // Record the restore as well, for the same reason as updateGridStateFocus.
+            // Record the restore: the OS event for it is suppressed (see stateManager).
             if let sm = stateManager {
                 Task { await sm.setFocusedWindow(wid) }
             }
@@ -110,8 +117,9 @@ class PickerManager {
     // MARK: - Show / Hide
 
     /// Show the picker, or toggle hide if already visible
+    /// warpMouse: move the mouse to a chosen window (the --mouse flag)
     /// Must be called on main thread
-    func show() {
+    func show(warpMouse: Bool = false) {
         dispatchPrecondition(condition: .onQueue(.main))
 
         // If already visible, treat as toggle — hide
@@ -121,6 +129,7 @@ class PickerManager {
         }
 
         isVisible = true
+        warpMouseOnFocus = warpMouse
         allItems = []  // Reset accumulated items for fresh show
         jlog("pick.show.begin")
 
@@ -160,7 +169,7 @@ class PickerManager {
     /// Show the picker for an RPC caller and wait for a result.
     /// The server still executes the action; the result is returned for informational purposes.
     /// Must be called on main thread (use MainActor.run from Task context).
-    func showForRPC() async -> PickerResult {
+    func showForRPC(warpMouse: Bool = false) async -> PickerResult {
         dispatchPrecondition(condition: .onQueue(.main))
 
         // If already visible, cancel and return cancelled
@@ -170,7 +179,7 @@ class PickerManager {
 
         let result: PickerResult = await withCheckedContinuation { continuation in
             self.pendingRPCContinuation = continuation
-            self.show()
+            self.show(warpMouse: warpMouse)
         }
 
         return result
@@ -282,20 +291,36 @@ class PickerManager {
                 }
             }()
 
-            // Execute the action
-            ActionExecutor.execute(action, onPID: onPID, onLaunchFail: onLaunchFail)
-
-            // For focusWindow: update GridState in Task{} then end suppression.
-            // Suppression remains active until Task runs, catching all stale events.
             if case .focusWindow(_, let windowID) = action {
+                // Focus through the command path (#55). The suppression session
+                // opened above stays open until the focus command has finished,
+                // so the stale events from hiding the picker are dropped too.
                 let reconciler = gridReconciler
+                let executor = commandExecutor
+                let warpMouse = warpMouseOnFocus
+                let submit: ((String) async -> CommandResult)? = executor.map { executor in
+                    { command in await executor.submit(command) }
+                }
                 Task { [weak self] in
-                    await self?.updateGridStateFocus(windowID)
-                    if let token = token {
-                        reconciler?.endAction(token, syncBorders: true)
-                    }
+                    await PickerFocusRoute.run(
+                        windowID: windowID,
+                        warpMouse: warpMouse,
+                        submit: submit,
+                        onRefused: {
+                            // The picker took focus and the chosen window did
+                            // not get it: give it back to the window before.
+                            await MainActor.run { [weak self] in self?.restorePreviousWindow() }
+                        },
+                        endSession: {
+                            if let token = token {
+                                reconciler?.endAction(token, syncBorders: true)
+                            }
+                        }
+                    )
                 }
             } else {
+                ActionExecutor.execute(action, onPID: onPID, onLaunchFail: onLaunchFail)
+
                 // Non-focus actions (openDir, openApp, exec): end suppression immediately.
                 // GridState has pre-picker focus which is correct until new window appears.
                 if let token = token {
@@ -315,29 +340,6 @@ class PickerManager {
         if let continuation = continuation {
             continuation.resume(returning: result)
         }
-    }
-
-    // MARK: - GridState Focus Update
-
-    /// Update GridState focus tracking to match the window we just focused via picker
-    private func updateGridStateFocus(_ windowID: UInt32) async {
-        // Authoritative for our own focus: the picker runs inside a suppression
-        // session that exists to drop the OS focus events for this very change.
-        await stateManager?.setFocusedWindow(windowID)
-
-        guard let gridState else { return }
-        guard let spaceID = await gridState.findSpaceContaining(windowID: windowID) else {
-            jlog("pick.focus.nostate", data: ["wid": windowID])
-            return
-        }
-        guard let cellID = await gridState.getWindowCell(windowID: windowID, inSpace: spaceID) else {
-            jlog("pick.focus.nocell", data: ["wid": windowID, "space": spaceID])
-            return
-        }
-        let cellWindows = await gridState.getCellWindows(spaceID: spaceID, cellID: cellID)
-        let windowIndex = cellWindows.firstIndex(of: windowID) ?? 0
-        await gridState.setFocus(spaceID: spaceID, cellID: cellID, windowIndex: windowIndex)
-        jlog("pick.focus.gridstate", data: ["wid": windowID, "cell": cellID, "idx": windowIndex])
     }
 
     // MARK: - Async Discovery

@@ -107,7 +107,7 @@ class GridCommandRouter {
             gridConfig: gridConfig,
             stateProvider: stateManager,
             windowController: windowManipulator,
-            stateManagerForOverride: stateManager
+            focusStateWriter: stateManager
         )
         gridFocus.setReconciler(gridReconciler)
 
@@ -405,6 +405,16 @@ class GridCommandRouter {
             let windowID = try await gridFocus.focusCell(spaceID: spaceID, cellID: cellID)
             return .ok("focused cell \(cellID) window \(windowID)")
 
+        case "window":
+            // @focus window <windowID> [--mouse] -- focus one specific window,
+            // on any display. The picker selects windows through this (#55).
+            guard let arg = cmd.args.first, let windowID = UInt32(arg), windowID != 0 else {
+                return .error("missing or invalid window ID")
+            }
+            let opts = MoveFocusOpts(warpMouse: cmd.flags.contains("mouse"))
+            let focused = try await gridFocus.focusWindow(windowID, opts: opts)
+            return .ok("focused window \(focused)")
+
         default:
             return .error("unknown focus action: \(cmd.action)")
         }
@@ -666,7 +676,12 @@ class GridCommandRouter {
     // ============================================================
 
     private func handlePick(_ cmd: ParsedCommand) async -> CommandResult {
-        // @pick [show] -- show the picker
+        // @pick [show] [--mouse] -- show the picker. With --mouse (-m), the
+        // mouse follows focus to a chosen window. The parser reads the token
+        // after the domain as the action, so `@pick -m` arrives with the flag
+        // in cmd.action.
+        let warpMouse = cmd.flags.contains("mouse") || cmd.action == "-m" || cmd.action == "--mouse"
+
         // 1. Capture focus state BEFORE showing picker (picker steals focus)
         let spaceID = await resolveActiveSpaceID()
         var cellID: String? = nil
@@ -714,7 +729,7 @@ class GridCommandRouter {
             if let wid = focusedWID, let pid = focusedPID {
                 PickerManager.shared.savePreviousWindow(windowID: wid, pid: pid)
             }
-            PickerManager.shared.show()
+            PickerManager.shared.show(warpMouse: warpMouse)
         }
         return .ok("picker shown")
     }

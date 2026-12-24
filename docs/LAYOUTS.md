@@ -315,6 +315,12 @@ grid focus prev                  # Cycle to previous window in cell
 grid focus cell <id>             # Jump focus to specific cell
 ```
 
+Hotkey command strings also accept `@focus window <windowID> [--mouse]`, which
+focuses one specific window on any display. The picker focuses the window you
+choose through this command, so a pick behaves like any other focus: grid
+state, borders and the active display follow it. `thegrid pick --mouse`
+(`@pick -m` in a hotkey) also moves the mouse to the picked window.
+
 ### Window Movement
 
 ```bash

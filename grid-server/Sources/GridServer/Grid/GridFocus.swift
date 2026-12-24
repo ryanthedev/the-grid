@@ -25,6 +25,7 @@ enum GridFocusError: Error, LocalizedError {
     case noLayoutOnSpace(String)
     case noDisplayBounds
     case noCellsOnAdjacentDisplay
+    case windowNotFocusable(UInt32, reason: String)
 
     var errorDescription: String? {
         switch self {
@@ -40,6 +41,7 @@ enum GridFocusError: Error, LocalizedError {
         case .noLayoutOnSpace(let id): return "no layout on space \(id)"
         case .noDisplayBounds: return "no display bounds"
         case .noCellsOnAdjacentDisplay: return "no cells on adjacent display"
+        case .windowNotFocusable(let id, let reason): return "window \(id) is \(reason)"
         }
     }
 }
@@ -55,9 +57,15 @@ class GridFocus {
     private weak var windowController: (any WindowController)?
     private weak var gridReconciler: GridReconciler?
 
-    // Concrete StateManager ref for overrideActiveSpace (not on StateProvider).
-    // Used only by cross-display focus navigation.
-    private weak var stateManagerForOverride: StateManager?
+    // Where the grid records a focus it made itself (focused window, active
+    // space override). Separate from StateProvider, which is read-only.
+    private weak var focusStateWriter: (any FocusStateWriter)?
+
+    // Moves the cursor. A property so tests can observe the warp instead of
+    // moving the real pointer.
+    var warpCursor: @Sendable (CGPoint) -> Void = { point in
+        CGWarpMouseCursorPosition(point)
+    }
 
     // Tracks recent focus attempts to detect ping-pong loops across repeated
     // focusWindowByID calls. Actor-isolated (#35): GridFocus is a plain class
@@ -72,13 +80,13 @@ class GridFocus {
         gridConfig: GridConfig,
         stateProvider: any StateProvider,
         windowController: any WindowController,
-        stateManagerForOverride: StateManager? = nil
+        focusStateWriter: (any FocusStateWriter)? = nil
     ) {
         self.gridState = gridState
         self.gridConfig = gridConfig
         self.stateProvider = stateProvider
         self.windowController = windowController
-        self.stateManagerForOverride = stateManagerForOverride
+        self.focusStateWriter = focusStateWriter
         jlog("focus.init")
     }
 
@@ -88,7 +96,7 @@ class GridFocus {
     }
 
     // ============================================================
-    // PUBLIC API (3 methods)
+    // PUBLIC API (4 methods)
     // ============================================================
 
     // moveFocus: move focus to adjacent cell in direction
@@ -415,6 +423,85 @@ class GridFocus {
         return try await focusCellByID(spaceID: spaceID, cellID: cellID)
     }
 
+    // focusWindow: focus one specific window, wherever it is (#55).
+    //
+    // This is the path for a window the user named directly -- the picker --
+    // rather than reached by direction. It does what directional focus does
+    // for the window it lands on, in this order:
+    //   1. refuse a minimized window
+    //   2. focus through the WindowController port, recording the focus
+    //   3. move the cell focus pointer (and with it previous-window tracking)
+    //   4. override the active space when the window is on another display
+    //   5. sync borders for the window's own space and display
+    //   6. warp the mouse to the window when asked
+    // A window outside the grid (floating) is still focused; step 3 is skipped.
+    func focusWindow(_ windowID: UInt32, opts: MoveFocusOpts) async throws -> UInt32 {
+        guard let gridState = gridState,
+              let stateProvider = stateProvider else {
+            throw GridFocusError.windowNotFound(windowID)
+        }
+
+        let wmState = await stateProvider.getState()
+        guard let window = wmState.windows[String(windowID)] else {
+            throw GridFocusError.windowNotFound(windowID)
+        }
+
+        // Raising a minimized window does not bring it on screen, so committing
+        // focus to it would leave the grid pointing at nothing. isHidden is not
+        // refused: it also covers windows on a space that is not showing and
+        // apps hidden with cmd-H, and activating either one shows it.
+        if window.isMinimized {
+            jlog("focus.window.refused", data: ["wid": Int(windowID), "reason": "minimized"])
+            throw GridFocusError.windowNotFocusable(windowID, reason: "minimized")
+        }
+
+        // The window's space: where the grid tracks it, else where the OS says.
+        let gridSpaceID = await gridState.findSpaceContaining(windowID: windowID)
+        let targetSpaceID = gridSpaceID ?? window.spaces.first.map { String($0) }
+        // Only a space currently showing on a display can be made active here.
+        // A window on a space that is not showing makes macOS switch spaces,
+        // and the space-change handling takes it from there.
+        let targetDisplay = targetSpaceID.flatMap { spaceID in
+            wmState.displays.first { String($0.currentSpaceID) == spaceID }
+        }
+
+        let actual = try await focusWindowByID(windowID)
+        guard actual == windowID else {
+            // The OS keeps handing focus to another window; state follows the
+            // OS through the normal focus events, not through this request.
+            throw GridFocusError.focusFailed(windowID)
+        }
+
+        if let gridSpaceID,
+           let cellID = await gridState.getWindowCell(windowID: windowID, inSpace: gridSpaceID) {
+            let cellWindows = await gridState.getCellWindows(spaceID: gridSpaceID, cellID: cellID)
+            if let windowIndex = cellWindows.firstIndex(of: windowID) {
+                await gridState.setFocus(spaceID: gridSpaceID, cellID: cellID, windowIndex: windowIndex)
+            }
+        }
+
+        if let targetDisplay, let targetSpaceID {
+            // Same reason as moveFocusCrossDisplay: macOS still reports the
+            // source display's space as active, and the border sync at the end
+            // of the action reads the active space.
+            if findActiveSpaceID(wmState) != targetSpaceID {
+                await focusStateWriter?.overrideActiveSpace(targetDisplay.currentSpaceID)
+            }
+            await gridReconciler?.syncBordersForSpace(targetSpaceID, displayUUID: targetDisplay.uuid)
+        }
+
+        if opts.warpMouse {
+            warpCursor(window.frame.center)
+        }
+
+        jlog("focus.window", data: [
+            "wid": Int(windowID),
+            "space": targetSpaceID ?? "none",
+            "inGrid": gridSpaceID != nil,
+        ])
+        return windowID
+    }
+
     // ============================================================
     // PRIVATE: Core focus mechanics
     // ============================================================
@@ -525,14 +612,15 @@ class GridFocus {
         throw GridFocusError.allWindowsUnfocusable(cellID)
     }
 
-    // focusWindowByID: focus a window via WindowManipulator with mismatch retry.
+    // focusWindowByID: focus a window through the WindowController port.
     //
-    // After the AX focus call, checks metadata.focusedWindowID (cached, no OS call).
-    // If the OS focused a different window, retries AX focus once.
-    // Logs on mismatch. Accepts reality after retry.
+    // Exactly one port call. A false result throws focusFailed. The check that
+    // the window really took focus, and the single raise-again when another
+    // window stole it back, live inside the port (WindowManipulator's steal
+    // check, FocusStealPolicy) -- this method must not raise a second time (#7).
     //
-    // Returns the actual focused window ID (requested ID if successful, or whatever
-    // the OS actually focused if mismatch was accepted after retry).
+    // Returns the requested ID, or the window the OS keeps focusing instead
+    // when the loop detector trips on a sustained re-steal.
     @discardableResult
     func focusWindowByID(_ windowID: UInt32) async throws -> UInt32 {
         guard let stateProvider = stateProvider,
@@ -577,7 +665,7 @@ class GridFocus {
         // Record the focus synchronously where a StateManager is wired so the
         // cache converges immediately (the cross-display path wires this; the
         // command path's StateManager updates via the AX event).
-        await stateManagerForOverride?.setFocusedWindow(windowID)
+        await focusStateWriter?.setFocusedWindow(windowID)
 
         // Yield one runloop tick so an in-flight appActivated notification for a
         // genuine OS focus steal (not our own lagging event) can land before the
@@ -740,7 +828,7 @@ class GridFocus {
         // the correct display. Without this, macOS metadata still reports
         // the source display as active (appActivated doesn't fire for
         // same-app cross-display focus).
-        await stateManagerForOverride?.overrideActiveSpace(UInt64(targetSpaceID))
+        await focusStateWriter?.overrideActiveSpace(UInt64(targetSpaceID))
 
         // Check what the OS actually focused — AX may raise a different
         // window of the same app. Update GridState to match reality.
@@ -1359,8 +1447,7 @@ class GridFocus {
         _ cellBounds: [String: CGRect]
     ) {
         guard let bounds = cellBounds[cellID] else { return }
-        let center = bounds.center
-        CGWarpMouseCursorPosition(center)
+        warpCursor(bounds.center)
     }
 
     // findActiveSpaceIDAfterCrossDisplay: find the target space for cross-display

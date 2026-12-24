@@ -249,7 +249,9 @@ let mcpTools: [MCPTool] = [
     MCPTool("mouse.warp", "Warp the mouse cursor to the center of a window.", [
         req("windowId", .string, "Window ID to warp cursor to"),
     ]),
-    MCPTool("pick.show", "Show the app/action picker overlay and return the user's selection."),
+    MCPTool("pick.show", "Show the app/action picker overlay and return the user's selection.", [
+        opt("mouse", .boolean, "Move the mouse to the window the user picks"),
+    ]),
 
     // Input tools. Coordinates are global screen points (top-left origin),
     // the same space display and window frames use -- not screenshot pixels.

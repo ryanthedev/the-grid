@@ -241,7 +241,7 @@ struct GridServerCommand: ParsableCommand {
             let windowManipulator = WindowManipulator(connectionID: connectionID)
 
             // Configure PickerManager with window manipulator for focus restoration
-            PickerManager.shared.configure(with: gridConfig, windowManipulator: windowManipulator, gridReconciler: gridReconciler, gridState: gridState, stateManager: StateManager.shared)
+            PickerManager.shared.configure(with: gridConfig, windowManipulator: windowManipulator, gridReconciler: gridReconciler, stateManager: StateManager.shared)
 
             let gridRecorder = GridRecorder(
                 gridState: gridState,
@@ -315,6 +315,8 @@ struct GridServerCommand: ParsableCommand {
             BFDManager.shared = bfdManager
             bfdManager.setCommandRouter(commandRouter)
             bfdManager.setCommandExecutor(commandExecutor)
+            // The picker focuses a chosen window through the same serial path.
+            PickerManager.shared.setCommandExecutor(commandExecutor)
             Task {
                 if await bfdManager.start() {
                     jlog("bfd.ready")

@@ -127,6 +127,7 @@ final class EventAllowlistTests: XCTestCase {
         "focus.init", "focus.mismatch", "focus.mismatch.accept",
         "focus.move", "focus.prune", "focus.restore.stale",
         "focus.restore.byidx",
+        "focus.window", "focus.window.refused",
 
         // An external app-activation focus assertion declined because a grid
         // action owned focus; its wid is derived from a lagged app-level API.
@@ -161,8 +162,8 @@ final class EventAllowlistTests: XCTestCase {
         "nudge.start", "nudge.stop", "nudge.timeout.reenable",
         "pick.discover.start", "pick.err.noaction", "pick.err.open",
         "pick.err.source", "pick.exec.err",
-        "pick.focus", "pick.focus.gridstate", "pick.focus.nocell",
-        "pick.focus.nostate", "pick.hide",
+        "pick.err.focus_route",
+        "pick.focus", "pick.hide",
         "pick.hist.encode_err", "pick.hist.invalid", "pick.hist.loaded",
         "pick.hist.parse_err", "pick.hist.save_err",
         "pick.selected", "pick.show", "pick.show.begin",

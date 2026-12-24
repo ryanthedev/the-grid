@@ -7,13 +7,15 @@ struct PickCommand: ParsableCommand {
         abstract: "Show the picker"
     )
 
+    @Flag(name: .long, help: "Move mouse to the picked window")
+    var mouse: Bool = false
     @OptionGroup var globals: GlobalOptions
 
     func run() throws {
         let client = makeClient(from: globals)
         defer { client.disconnect() }
 
-        let result = try client.call("pick.show")
+        let result = try client.call("pick.show", params: ["mouse": mouse])
 
         if let cancelled = result["cancelled"] as? Bool, cancelled {
             // Picker was cancelled, exit silently

@@ -260,7 +260,7 @@ Rules that keep input reliable:
 - `display.list` [read-only], `display.get([uuid], [active])`
 - `dump` — every window with frame, app, title, spaces; every display and app. Large.
 - `mouse.warp(windowId)` — cursor to the center of a window
-- `pick.show` — opens the picker and **blocks until the user chooses**. Only call it when the user is at the keyboard and expects it.
+- `pick.show([mouse])` — opens the picker and **blocks until the user chooses**. Only call it when the user is at the keyboard and expects it. A picked window is focused like any focus command (state, borders, other displays); `mouse: true` also moves the cursor to it (`thegrid pick --mouse`, or `@pick -m` in a hotkey). A minimized window is refused and focus returns to the window before.
 
 ## Interpreting data
 

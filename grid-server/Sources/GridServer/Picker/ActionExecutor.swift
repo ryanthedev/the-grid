@@ -25,23 +25,11 @@ struct ActionExecutor {
         onLaunchFail: ((String) -> Void)? = nil
     ) {
         switch action {
-        case .focusWindow(let pid, let windowID):
-            guard pid > 0, windowID != 0 else {
-                jlog("pick.focus", data: [
-                    "pid": "\(pid)",
-                    "wid": "\(windowID)",
-                    "ok": "false"
-                ])
-                return
-            }
-            let connectionID = SLSMainConnectionID()
-            let manipulator = WindowManipulator(connectionID: connectionID)
-            let success = manipulator.focusWindow(pid: pid, windowID: windowID)
-            jlog("pick.focus", data: [
-                "pid": "\(pid)",
-                "wid": "\(windowID)",
-                "ok": "\(success)"
-            ])
+        case .focusWindow(_, let windowID):
+            // A chosen window is focused through the command path, by
+            // PickerManager via PickerFocusRoute (#55) -- never raised from
+            // here, which skipped everything GridFocus does around a focus.
+            jlog("pick.err.focus_route", data: ["wid": "\(windowID)"])
 
         case .openApp(let bundleID):
             guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {

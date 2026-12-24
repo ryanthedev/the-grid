@@ -1167,9 +1167,11 @@ completion(Response(id: request.id, result: AnyCodable(["success": true])))
         // MARK: - Picker
 
         // pick.show - trigger the picker UI and wait for user selection
+        // params: { mouse?: bool } -- move the mouse to a chosen window
         register(method: "pick.show") { request, completion in
+            let warpMouse = request.params?["mouse"]?.value as? Bool ?? false
             Task { @MainActor in
-                let result = await PickerManager.shared.showForRPC()
+                let result = await PickerManager.shared.showForRPC(warpMouse: warpMouse)
 
                 let response: Response
                 switch result {
