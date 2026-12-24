@@ -1,6 +1,5 @@
 # Floor repository policy for theGrid
 auto_push = true
-agent_timeout_ms = 1800000
 
 [oracle]
 # Checks run on the build Mac (SSH alias `mini`) in a checkout it keeps, or here when its line is full.
