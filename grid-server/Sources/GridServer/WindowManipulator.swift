@@ -646,11 +646,11 @@ return true
 
     /// Focus window with yabai-style raise (handles same-app windows properly)
     /// Uses: _SLPSSetFrontProcessWithOptions + event synthesis + AXRaise
-    private func focusWindowWithRaise(pid: pid_t, windowID: UInt32) -> Bool {
+    private func focusWindowWithRaise(pid: pid_t, windowID: UInt32) -> FocusRaiseResult {
         // 0. Reject invalid PID / null window ID before any SLPS call.
         guard pid > 0, windowID != 0 else {
             JSONLogger.shared.log("warn.focus", data: ["reason": "invalid_target", "pid": pid, "wid": windowID])
-            return false
+            return .notIssued
         }
 
         // 1. Get and validate PSN from PID first (must be pid > 0, noErr, non-zero PSN)
@@ -675,7 +675,7 @@ return true
             return focusWindowFallback(pid: pid, windowID: windowID)
         case .notFound:
             JSONLogger.shared.log("warn.focus", data: ["reason": "stale_window", "pid": pid, "wid": windowID])
-            return false
+            return .notIssued
         }
 
         // 2. Set front process with window context.
@@ -718,7 +718,7 @@ return true
         }
 
         // #21: classify the real outcome instead of returning true unconditionally.
-        return classifyFocusResult(FocusRaiseOutcome(
+        return classifyFocusRaise(FocusRaiseOutcome(
             psnResolved: true,
             slpsFrontSucceeded: slpsFrontSucceeded,
             axElementPresent: axElementPresent,
@@ -728,39 +728,48 @@ return true
     }
 
     /// Fallback focus method (NSRunningApplication + AX)
-    private func focusWindowFallback(pid: pid_t, windowID: UInt32) -> Bool {
+    private func focusWindowFallback(pid: pid_t, windowID: UInt32) -> FocusRaiseResult {
         guard pid > 0, windowID != 0 else {
-            return false
+            return .notIssued
         }
-        if let app = NSRunningApplication(processIdentifier: pid) {
-            app.activate(options: [.activateIgnoringOtherApps])
-        }
+        // Whether the app was asked to come forward. Without a raise this is
+        // all that was issued, and it cannot confirm the window (#55).
+        let activated = NSRunningApplication(processIdentifier: pid)?
+            .activate(options: [.activateIgnoringOtherApps]) ?? false
         // #21: the AX raise is the only step whose outcome confirms focus
         // actually moved. A missing element / failed raise is a real failure.
         guard let element = getAXElement(pid: pid, windowID: windowID) else {
             JSONLogger.shared.log("warn.focus", data: ["reason": "fallback_no_ax_element", "wid": windowID])
-            return false
+            return activated ? .unconfirmed : .notIssued
         }
         let raiseErr = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
         if raiseErr != .success {
             JSONLogger.shared.log("warn.focus", data: ["reason": "fallback_ax_raise_fail", "wid": windowID])
-            return false
+            return activated ? .unconfirmed : .notIssued
         }
-        return true
+        return .confirmed
     }
 
     /// Focus a window by raising it and activating its app
     /// Uses yabai-style event synthesis for reliable same-app window focus
     func focusWindow(pid: pid_t, windowID: UInt32) -> Bool {
+        return raiseWindow(pid: pid, windowID: windowID) == .confirmed
+    }
+
+    /// focusWindow, reporting what was issued rather than only success (#55).
+    func raiseWindow(pid: pid_t, windowID: UInt32) -> FocusRaiseResult {
         JSONLogger.shared.log("ax.focus", data: ["pid": pid, "wid": windowID])
 
         let seq = FocusRequestSequence.next()
         let result = focusWindowWithRaise(pid: pid, windowID: windowID)
 
-        if !result {
-            JSONLogger.shared.log("err.focus", data: ["wid": windowID])
-        } else {
+        switch result {
+        case .confirmed:
             scheduleStealCheck(pid: pid, windowID: windowID, seq: seq, retries: 0)
+        case .unconfirmed:
+            JSONLogger.shared.log("err.focus", data: ["wid": windowID, "issued": true])
+        case .notIssued:
+            JSONLogger.shared.log("err.focus", data: ["wid": windowID])
         }
         return result
     }
@@ -874,6 +883,11 @@ extension WindowManipulator: WindowController {
     // Wraps the synchronous focusWindow(pid:windowID:) as async.
     func focusWindow(windowID: UInt32, pid: pid_t) async -> Bool {
         return focusWindow(pid: pid, windowID: windowID)
+    }
+
+    // The same request, reporting what was issued (#55).
+    func raiseWindow(windowID: UInt32, pid: pid_t) async -> FocusRaiseResult {
+        return raiseWindow(pid: pid, windowID: windowID)
     }
 
     // Set window frame via the WindowController port.

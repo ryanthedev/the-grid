@@ -8,6 +8,21 @@
 
 import AppKit
 
+/// The window that had focus when a picker opened, to give focus back to.
+struct PickerPreviousWindow: Equatable, Sendable {
+    let windowID: UInt32
+    let pid: pid_t
+
+    /// The focused window in `state`, or nil when there is none to go back to.
+    static func focused(in state: WindowManagerState) -> PickerPreviousWindow? {
+        guard let windowID = state.metadata.focusedWindowID, windowID != 0,
+              let pid = state.windows[String(windowID)]?.pid, pid > 0 else {
+            return nil
+        }
+        return PickerPreviousWindow(windowID: windowID, pid: pid)
+    }
+}
+
 /// Orchestrates the picker window lifecycle and async item discovery
 /// All methods must be called on the main thread
 class PickerManager {
@@ -29,15 +44,18 @@ class PickerManager {
     // Grid config for picker sources (actions, zoxide path)
     private var gridConfig: GridConfig?
 
-    // Window that was focused before the picker was shown (for cancel restoration)
-    private var previousWindowID: UInt32?
-    private var previousWindowPID: pid_t?
-    private var windowManipulator: WindowManipulator?
+    // Window that was focused when THIS picker opened (for restoring focus on
+    // a cancel or a refused pick). Every show() replaces it, also with nil, and
+    // every result takes it, so it never outlives the picker it belongs to.
+    private var previousWindow: PickerPreviousWindow?
+    // Raises a window to give focus back. Synchronous, main thread
+    // (WindowManipulator.focusWindow); a closure so tests can observe it.
+    private var raiseWindow: ((_ pid: pid_t, _ windowID: UInt32) -> Bool)?
     private var gridReconciler: GridReconciler?
-    // Needed so a cancel records the restored focus in StateManager metadata:
-    // the picker suppresses reconciliation for exactly the .appActivated event
+    // Needed so a restore records the focus in StateManager metadata: the
+    // picker suppresses reconciliation for exactly the .appActivated event
     // that would otherwise report it, and that event may not fire at all.
-    private var stateManager: StateManager?
+    private var focusStateWriter: (any FocusStateWriter)?
     private var isHandlingResult: Bool = false
 
     // The serial command path. A chosen window is focused by submitting
@@ -52,9 +70,9 @@ class PickerManager {
     // Set by GridCommandRouter before show(), cleared in hide()
     var onLaunch: ((PickerAction) -> Void)?
 
-    private init() {
-        // Load history from disk on server start
-        history = PickerHistory.load()
+    // history: the server's instance loads it from disk; tests pass their own.
+    init(history: PickerHistory = PickerHistory.load()) {
+        self.history = history
         jlog("pick.hist.loaded", data: [
             "entries": "\(history.frequency.count)",
             "previous": history.previous
@@ -66,15 +84,32 @@ class PickerManager {
         dispatchPrecondition(condition: .onQueue(.main))
         self.gridConfig = config
         if let wm = windowManipulator {
-            self.windowManipulator = wm
+            self.raiseWindow = { pid, windowID in wm.focusWindow(pid: pid, windowID: windowID) }
         }
         if let gr = gridReconciler {
             self.gridReconciler = gr
         }
         if let sm = stateManager {
-            self.stateManager = sm
+            self.focusStateWriter = sm
         }
     }
+
+    // _test_setRestorePorts: observe the focus restore instead of raising a
+    // real window. The window server is not available to tests.
+    func _test_setRestorePorts(
+        raiseWindow: @escaping (_ pid: pid_t, _ windowID: UInt32) -> Bool,
+        focusStateWriter: any FocusStateWriter
+    ) {
+        self.raiseWindow = raiseWindow
+        self.focusStateWriter = focusStateWriter
+    }
+
+    // _test_previousWindow: the window a cancel or refused pick would restore.
+    var _test_previousWindow: PickerPreviousWindow? { previousWindow }
+
+    // _test_lastPickTask: the focus of the last picked window, which
+    // handleResult leaves running. Tests await it instead of sleeping.
+    private(set) var _test_lastPickTask: Task<Void, Never>?
 
     /// Wire the serial command path (created after configure, like BFDManager's).
     func setCommandExecutor(_ executor: CommandExecutor) {
@@ -84,32 +119,28 @@ class PickerManager {
 
     // MARK: - Focus Restoration
 
-    /// Save the currently focused window so we can restore on cancel.
-    /// Must be called on main thread, before show().
-    func savePreviousWindow(windowID: UInt32, pid: pid_t) {
-        dispatchPrecondition(condition: .onQueue(.main))
-        guard windowID != 0, pid > 0 else {
-            previousWindowID = nil
-            previousWindowPID = nil
-            return
-        }
-        previousWindowID = windowID
-        previousWindowPID = pid
+    /// Record the window focused as this picker opens. Called by show() on
+    /// every open; nil clears what an earlier picker saved.
+    private func savePreviousWindow(_ previous: PickerPreviousWindow?) {
+        previousWindow = previous
     }
 
-    /// Restore focus to the window that was active before the picker was shown.
-    private func restorePreviousWindow() {
-        let wid = previousWindowID
-        let pid = previousWindowPID
-        previousWindowID = nil
-        previousWindowPID = nil
-        guard let wid, let pid, wid != 0, pid > 0, let wm = windowManipulator else {
+    /// Take the saved window, leaving none: each result uses it at most once.
+    private func takePreviousWindow() -> PickerPreviousWindow? {
+        let previous = previousWindow
+        previousWindow = nil
+        return previous
+    }
+
+    /// Give focus back to the window that had it when the picker opened.
+    private func restoreFocus(to previous: PickerPreviousWindow?) {
+        guard let previous, let raiseWindow else {
             return
         }
-        if wm.focusWindow(pid: pid, windowID: wid) {
-            // Record the restore: the OS event for it is suppressed (see stateManager).
-            if let sm = stateManager {
-                Task { await sm.setFocusedWindow(wid) }
+        if raiseWindow(previous.pid, previous.windowID) {
+            // Record the restore: the OS event for it is suppressed (see focusStateWriter).
+            if let writer = focusStateWriter {
+                Task { await writer.setFocusedWindow(previous.windowID) }
             }
         }
     }
@@ -118,8 +149,11 @@ class PickerManager {
 
     /// Show the picker, or toggle hide if already visible
     /// warpMouse: move the mouse to a chosen window (the --mouse flag)
+    /// previous: the window focused right now, before the picker takes focus
+    ///   (PickerPreviousWindow.focused(in:)). Required so no way of opening
+    ///   the picker can leave an earlier picker's window to be restored.
     /// Must be called on main thread
-    func show(warpMouse: Bool = false) {
+    func show(warpMouse: Bool = false, previous: PickerPreviousWindow?) {
         dispatchPrecondition(condition: .onQueue(.main))
 
         // If already visible, treat as toggle — hide
@@ -128,11 +162,21 @@ class PickerManager {
             return
         }
 
+        beginSession(warpMouse: warpMouse, previous: previous)
+        presentWindow()
+    }
+
+    /// The state a newly opened picker starts from. Separate from the window
+    /// so it can run without one.
+    func beginSession(warpMouse: Bool, previous: PickerPreviousWindow?) {
+        savePreviousWindow(previous)
         isVisible = true
         warpMouseOnFocus = warpMouse
         allItems = []  // Reset accumulated items for fresh show
         jlog("pick.show.begin")
+    }
 
+    private func presentWindow() {
         // Create window lazily — reuse across show/hide cycles
         if window == nil {
             jlog("pick.window.create")
@@ -169,7 +213,7 @@ class PickerManager {
     /// Show the picker for an RPC caller and wait for a result.
     /// The server still executes the action; the result is returned for informational purposes.
     /// Must be called on main thread (use MainActor.run from Task context).
-    func showForRPC(warpMouse: Bool = false) async -> PickerResult {
+    func showForRPC(warpMouse: Bool = false, previous: PickerPreviousWindow?) async -> PickerResult {
         dispatchPrecondition(condition: .onQueue(.main))
 
         // If already visible, cancel and return cancelled
@@ -179,7 +223,7 @@ class PickerManager {
 
         let result: PickerResult = await withCheckedContinuation { continuation in
             self.pendingRPCContinuation = continuation
-            self.show(warpMouse: warpMouse)
+            self.show(warpMouse: warpMouse, previous: previous)
         }
 
         return result
@@ -216,9 +260,13 @@ class PickerManager {
     // MARK: - Result Handling
 
     /// Called by PickerWindow.onResult callback
-    private func handleResult(_ result: PickerResult) {
+    func handleResult(_ result: PickerResult) {
         isHandlingResult = true
         defer { isHandlingResult = false }
+
+        // This picker is over: whatever happens next, its saved window is used
+        // at most once, here, and never by a later picker.
+        let previous = takePreviousWindow()
 
         // Capture callbacks before hide() clears them
         let continuation = pendingRPCContinuation
@@ -301,16 +349,12 @@ class PickerManager {
                 let submit: ((String) async -> CommandResult)? = executor.map { executor in
                     { command in await executor.submit(command) }
                 }
-                Task { [weak self] in
-                    await PickerFocusRoute.run(
+                _test_lastPickTask = Task { [weak self] in
+                    await self?.focusPicked(
                         windowID: windowID,
                         warpMouse: warpMouse,
+                        previous: previous,
                         submit: submit,
-                        onRefused: {
-                            // The picker took focus and the chosen window did
-                            // not get it: give it back to the window before.
-                            await MainActor.run { [weak self] in self?.restorePreviousWindow() }
-                        },
                         endSession: {
                             if let token = token {
                                 reconciler?.endAction(token, syncBorders: true)
@@ -329,7 +373,7 @@ class PickerManager {
             }
 
         case .cancelled:
-            restorePreviousWindow()
+            restoreFocus(to: previous)
             // GridState already has correct pre-picker focus. Just end suppression.
             if let token = token {
                 gridReconciler?.endAction(token, syncBorders: true)
@@ -340,6 +384,31 @@ class PickerManager {
         if let continuation = continuation {
             continuation.resume(returning: result)
         }
+    }
+
+    /// Focus the window chosen in the picker through the command path.
+    ///
+    /// previous: the window focused when the picker opened. Focus goes back to
+    ///   it only when the pick was refused before anything was raised. After a
+    ///   raise that could not be confirmed the pick stands and nothing is
+    ///   restored: raising the old window again would undo what the user chose.
+    @discardableResult
+    func focusPicked(
+        windowID: UInt32,
+        warpMouse: Bool,
+        previous: PickerPreviousWindow?,
+        submit: ((String) async -> CommandResult)?,
+        endSession: () -> Void
+    ) async -> CommandResult {
+        await PickerFocusRoute.run(
+            windowID: windowID,
+            warpMouse: warpMouse,
+            submit: submit,
+            onRefused: {
+                await MainActor.run { [weak self] in self?.restoreFocus(to: previous) }
+            },
+            endSession: endSession
+        )
     }
 
     // MARK: - Async Discovery

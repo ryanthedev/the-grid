@@ -9,6 +9,7 @@
 //
 //   FocusSequenceGate    — DW-3.5 (#17): reject stale (older-than-current) focus events.
 //   classifyFocusResult  — DW-3.1 (#21): success only when every native step succeeded.
+//   classifyFocusRaise   — #55: the same steps as confirmed / unconfirmed / notIssued.
 //   selectNonEmptyCandidate — DW-3.3 (#8): skip empty directional cells.
 //   shouldSweepCorrect   — DW-3.4 (#13): focusSweep guard (fence + generation + suppression).
 //   shouldSkipRestore    — DW-3.10 (#59s): restore-focus space-membership check (instrument-only).
@@ -62,11 +63,37 @@ struct FocusRaiseOutcome {
 // already front. Focus cycling then skipped it as unfocusable and focused the
 // next window, dropping iPhone Mirroring behind it.
 func classifyFocusResult(_ outcome: FocusRaiseOutcome) -> Bool {
-    guard outcome.psnResolved else { return false }
-    guard outcome.slpsFrontSucceeded else { return false }
-    guard outcome.axElementPresent else { return false }
-    guard outcome.axRaiseSucceeded || outcome.windowConfirmedFront else { return false }
-    return true
+    return classifyFocusRaise(outcome) == .confirmed
+}
+
+// What a focus request did to the window server, for callers that must tell
+// "nothing happened" from "it was asked for, but could not be checked" (#55).
+enum FocusRaiseResult: Equatable, Sendable {
+    // The front-process switch and the raise both landed, or the app reports
+    // the window as its front window.
+    case confirmed
+    // A front-process switch or a raise was issued, but accessibility could not
+    // confirm the window took focus. A window on a space that is not showing
+    // is the common case: some apps (kitty) leave such a window out of
+    // kAXWindows, so there is no element to raise or to ask.
+    case unconfirmed
+    // Nothing was issued: no process, no live window, or no native call landed.
+    case notIssued
+}
+
+// classifyFocusRaise: the three-way form of classifyFocusResult. `.confirmed`
+// here is exactly the case classifyFocusResult calls success.
+func classifyFocusRaise(_ outcome: FocusRaiseOutcome) -> FocusRaiseResult {
+    guard outcome.psnResolved else { return .notIssued }
+    let raised = outcome.axElementPresent
+        && (outcome.axRaiseSucceeded || outcome.windowConfirmedFront)
+    if outcome.slpsFrontSucceeded {
+        return raised ? .confirmed : .unconfirmed
+    }
+    // No front-process switch. A raise that still landed moved the window
+    // within its app, so something was issued; otherwise nothing was.
+    let raiseLanded = outcome.axElementPresent && outcome.axRaiseSucceeded
+    return raiseLanded ? .unconfirmed : .notIssued
 }
 
 // MARK: - Directional empty-cell skip (DW-3.3, #8)

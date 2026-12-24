@@ -1116,6 +1116,15 @@ actor GridReconciler: StateEventHandler {
             return
         }
 
+        // A focus waiting for this space (a window picked on a space that was
+        // not showing, #55) is confirmed now, even during suppression: the
+        // picker's own session may still be open when the space arrives.
+        // The event then continues to its normal handling below.
+        if case .spaceActivated(let spaceID, _) = event,
+           let focus = syncState.getFocus(), focus.hasPendingFocus(forSpace: spaceID) {
+            await focus.confirmPendingFocus(spaceID: spaceID)
+        }
+
         // Lock, unlock and wake must always be processed. Dropping one during
         // an action would leave the lock flag stuck and defer every later
         // wake and display refresh until the next unlock.

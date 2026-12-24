@@ -23,8 +23,11 @@ enum PickerFocusRoute {
     //
     // submit: the serial command path (CommandExecutor.submit). nil means it
     //   was never wired; the pick is refused rather than focused another way.
-    // onRefused: runs when the window could not be focused, while the picker's
-    //   session is still open, so the picker can put focus back.
+    // onRefused: runs only when the pick was refused before anything was
+    //   raised (CommandResult.Failure.refused), while the picker's session is
+    //   still open, so the picker can put focus back. It does NOT run when the
+    //   focus was issued but could not be confirmed: the user's pick stands,
+    //   and putting focus back would undo it.
     // endSession: ends the suppression session the picker opened before it hid.
     @discardableResult
     static func run(
@@ -44,10 +47,11 @@ enum PickerFocusRoute {
         jlog("pick.focus", data: [
             "wid": "\(windowID)",
             "ok": "\(result.success)",
+            "failure": result.failure.map { "\($0)" } ?? "none",
             "msg": result.message,
         ])
 
-        if !result.success {
+        if result.failure == .refused {
             await onRefused()
         }
         endSession()

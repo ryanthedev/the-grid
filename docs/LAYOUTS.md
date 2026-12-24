@@ -319,7 +319,20 @@ Hotkey command strings also accept `@focus window <windowID> [--mouse]`, which
 focuses one specific window on any display. The picker focuses the window you
 choose through this command, so a pick behaves like any other focus: grid
 state, borders and the active display follow it. `thegrid pick --mouse`
-(`@pick -m` in a hotkey) also moves the mouse to the picked window.
+(`@pick -m` in a hotkey) also moves the mouse to the picked window; without
+the flag the mouse stays where it is.
+
+How a pick can end:
+
+- **Focused.** State, borders and (with `--mouse`) the mouse follow.
+- **On a space that is not showing.** macOS switches to that space; grid state,
+  borders and the mouse follow once it is showing (within 5 seconds). The log
+  shows `focus.window.pending`, then `focus.window.confirmed`, or
+  `focus.window.pending.expired` when the switch never came.
+- **Refused** (minimized, hidden, gone): nothing is raised and focus returns to
+  the window that was focused when the picker opened.
+- **Raised but not confirmable** by accessibility: the pick stands, focus is
+  not put back, and grid state follows the focus events macOS reports.
 
 ### Window Movement
 

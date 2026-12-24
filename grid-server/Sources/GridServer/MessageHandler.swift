@@ -1171,7 +1171,10 @@ completion(Response(id: request.id, result: AnyCodable(["success": true])))
         register(method: "pick.show") { request, completion in
             let warpMouse = request.params?["mouse"]?.value as? Bool ?? false
             Task { @MainActor in
-                let result = await PickerManager.shared.showForRPC(warpMouse: warpMouse)
+                // The window focused now, before the picker takes focus: a
+                // refused pick or a cancel gives focus back to it.
+                let previous = PickerPreviousWindow.focused(in: await StateManager.shared.getState())
+                let result = await PickerManager.shared.showForRPC(warpMouse: warpMouse, previous: previous)
 
                 let response: Response
                 switch result {

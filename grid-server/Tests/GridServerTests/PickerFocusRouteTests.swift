@@ -28,6 +28,8 @@ private final class PickEventLog: @unchecked Sendable {
 private final class RecordingWindowController: WindowController, @unchecked Sendable {
     private let log: PickEventLog
     var focusResult = true
+    // What the port reports for one window, when not plain success/failure.
+    var raiseResults: [UInt32: FocusRaiseResult] = [:]
     var depthProbe: (() -> Int)?
     private(set) var depthAtFocus: [Int] = []
 
@@ -36,9 +38,16 @@ private final class RecordingWindowController: WindowController, @unchecked Send
     }
 
     func focusWindow(windowID: UInt32, pid: pid_t) async -> Bool {
+        await raiseWindow(windowID: windowID, pid: pid) == .confirmed
+    }
+
+    func raiseWindow(windowID: UInt32, pid: pid_t) async -> FocusRaiseResult {
         depthAtFocus.append(depthProbe?() ?? -1)
         log.add("focus:\(windowID)")
-        return focusResult
+        if let result = raiseResults[windowID] {
+            return result
+        }
+        return focusResult ? .confirmed : .notIssued
     }
 
     func setWindowFrame(windowID: UInt32, pid: pid_t, frame: CGRect) async -> Bool {
@@ -52,20 +61,44 @@ private final class RecordingWindowController: WindowController, @unchecked Send
     }
 }
 
-// FocusStateWriter port: what StateManager is told about the focus.
+// FocusStateWriter port: what StateManager is told about the focus. Like
+// StateManager, it applies each write to the state the readers see, so a
+// later read of the active space and display (the border sync at the end of
+// an action) sees what the focus command wrote.
 private final class RecordingFocusStateWriter: FocusStateWriter, @unchecked Sendable {
     private let log: PickEventLog
+    private let stateProvider: MockStateProvider?
 
-    init(log: PickEventLog) {
+    init(log: PickEventLog, stateProvider: MockStateProvider? = nil) {
         self.log = log
+        self.stateProvider = stateProvider
     }
 
+    // Mirrors StateManager.setFocusedWindow: focused window, the display its
+    // frame is on, and its first space.
     func setFocusedWindow(_ windowID: UInt32) async {
         log.add("state.focused:\(windowID)")
+        guard let stateProvider else { return }
+        var state = stateProvider.state
+        state.metadata.focusedWindowID = windowID
+        if let window = state.windows[String(windowID)] {
+            if let display = state.displays.first(where: { $0.frame?.contains(window.frame.origin) == true }) {
+                state.metadata.activeDisplayUUID = display.uuid
+            }
+            if let space = window.spaces.first {
+                state.metadata.activeSpaceID = space
+            }
+        }
+        stateProvider.state = state
     }
 
+    // Mirrors StateManager.overrideActiveSpace.
     func overrideActiveSpace(_ spaceID: UInt64) async {
         log.add("state.space:\(spaceID)")
+        guard let stateProvider else { return }
+        var state = stateProvider.state
+        state.metadata.activeSpaceID = spaceID
+        stateProvider.state = state
     }
 }
 
@@ -103,6 +136,7 @@ final class PickerFocusRouteTests: XCTestCase {
     private struct Harness {
         let log: PickEventLog
         let windowController: RecordingWindowController
+        let stateProvider: MockStateProvider
         let gridState: GridState
         let gridFocus: GridFocus
         let reconciler: GridReconciler
@@ -152,6 +186,8 @@ final class PickerFocusRouteTests: XCTestCase {
 
     // Two displays. DISP-LEFT (space 10) is active and holds 101, 102, 103 in
     // its left cell with 101 focused. DISP-RIGHT (space 20) holds 201.
+    // DISP-LEFT also has space 30, which is not showing; it holds 300 (focused
+    // there) and 301. Window 401 is on space 10 but floats outside the grid.
     private func makeHarness(
         mutate: (inout WindowManagerState) -> Void = { _ in }
     ) async -> Harness {
@@ -160,6 +196,7 @@ final class PickerFocusRouteTests: XCTestCase {
             makeDisplay(uuid: "DISP-LEFT", spaceID: 10, x: 0),
             makeDisplay(uuid: "DISP-RIGHT", spaceID: 20, x: 1920),
         ]
+        wmState.displays[0].spaces = [10, 30]
         wmState.metadata.activeSpaceID = 10
         wmState.metadata.activeDisplayUUID = "DISP-LEFT"
         wmState.metadata.focusedWindowID = 101
@@ -172,9 +209,22 @@ final class PickerFocusRouteTests: XCTestCase {
             spaceID: 20,
             frame: CGRect(x: 1920, y: 0, width: 960, height: 1080)
         )
+        for wid: UInt32 in [300, 301] {
+            wmState.windows[String(wid)] = makeWindow(id: wid, spaceID: 30, frame: leftFrame)
+        }
+        wmState.windows["401"] = makeWindow(
+            id: 401,
+            spaceID: 10,
+            frame: CGRect(x: 200, y: 100, width: 400, height: 300)
+        )
+        // Not a standard window, so the grid never adopts it into a cell.
+        wmState.windows["401"]?.subrole = "AXFloatingWindow"
         mutate(&wmState)
 
         let gridState = GridState(storage: InMemoryGridStorage())
+        await gridState.setCurrentLayout(spaceID: "30", layoutID: "two-col", layoutIndex: 0)
+        await gridState.setWindowAssignments(spaceID: "30", assignments: ["left": [300, 301], "right": []])
+        await gridState.setFocus(spaceID: "30", cellID: "left", windowIndex: 0)
         await gridState.setCurrentLayout(spaceID: "10", layoutID: "two-col", layoutIndex: 0)
         await gridState.setWindowAssignments(spaceID: "10", assignments: ["left": [101, 102, 103], "right": []])
         await gridState.setFocus(spaceID: "10", cellID: "left", windowIndex: 0)
@@ -190,7 +240,7 @@ final class PickerFocusRouteTests: XCTestCase {
         let log = PickEventLog()
         let mockState = MockStateProvider(state: wmState)
         let windowController = RecordingWindowController(log: log)
-        let focusStateWriter = RecordingFocusStateWriter(log: log)
+        let focusStateWriter = RecordingFocusStateWriter(log: log, stateProvider: mockState)
         let borderRenderer = RecordingBorderRenderer(log: log)
         let gridFocus = GridFocus()
         let reconciler = GridReconciler()
@@ -240,6 +290,7 @@ final class PickerFocusRouteTests: XCTestCase {
         return Harness(
             log: log,
             windowController: windowController,
+            stateProvider: mockState,
             gridState: gridState,
             gridFocus: gridFocus,
             reconciler: reconciler,
@@ -269,6 +320,21 @@ final class PickerFocusRouteTests: XCTestCase {
         )
     }
 
+    // Waits for work the pick leaves running in a detached task (the border
+    // sync at the end of the picker's session).
+    private func waitFor(
+        _ what: String,
+        in harness: Harness,
+        _ condition: ([String]) -> Bool
+    ) async {
+        // The bound only ends a hang; no test depends on it elapsing.
+        for _ in 0..<3000 {
+            if condition(harness.log.events) { return }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("timed out waiting for \(what); events: \(harness.log.events)")
+    }
+
     // Suppression, one focus call, state record, active space override on the
     // other display, border sync of the TARGET space, then the mouse warp --
     // in that order, and all inside the suppressed action.
@@ -292,8 +358,19 @@ final class PickerFocusRouteTests: XCTestCase {
                        "the focus call must run inside the suppressed focus action")
         XCTAssertEqual(harness.reconciler._test_suppressionDepth, 0,
                        "suppression must be released once the pick is done")
-        XCTAssertFalse(harness.log.events.contains("borders:DISP-LEFT:201"),
-                       "borders for the picked window must not be synced on the source display")
+
+        // The picker's session ends after the focus command and syncs borders
+        // for the active space. That sync must land on the target display too:
+        // every border sync this pick causes, from the focus command and from
+        // the end of the session, is for DISP-RIGHT. A sync of the source
+        // display -- by the focus command, or by a session end that still sees
+        // space 10 as active -- shows up here as a "borders:DISP-LEFT:" event.
+        await waitFor("the end-of-session border sync", in: harness) { events in
+            events.filter { $0.hasPrefix("borders:") }.count >= 2
+        }
+        let borderSyncs = harness.log.events.filter { $0.hasPrefix("borders:") }
+        XCTAssertEqual(Set(borderSyncs), ["borders:DISP-RIGHT:201"],
+                       "no border sync caused by the pick may target the source display")
     }
 
     // Same display, no --mouse: no override, no warp, borders synced where the
@@ -338,16 +415,16 @@ final class PickerFocusRouteTests: XCTestCase {
         let harness = await makeHarness { wmState in
             wmState.windows["103"]?.isMinimized = true
         }
-        let refused = expectation(description: "picker told the pick was refused")
+        let refused = PickEventLog()
 
         let result = await pick(103, warpMouse: true, in: harness) {
             // The picker's suppression session must still be open here, so its
             // focus restore is covered too.
-            XCTAssertEqual(harness.reconciler._test_suppressionDepth, 1)
-            refused.fulfill()
+            refused.add("refused at depth \(harness.reconciler._test_suppressionDepth)")
         }
 
-        await fulfillment(of: [refused], timeout: 1)
+        XCTAssertEqual(refused.events, ["refused at depth 1"],
+                       "the picker is told once, while its session is still open")
         XCTAssertFalse(result.success)
         XCTAssertTrue(result.message.contains("minimized"), result.message)
         XCTAssertFalse(harness.log.events.contains { $0.hasPrefix("focus:") })
@@ -369,6 +446,7 @@ final class PickerFocusRouteTests: XCTestCase {
         let result = await pick(102, warpMouse: true, in: harness)
 
         XCTAssertFalse(result.success)
+        XCTAssertEqual(result.failure, .refused, "nothing was issued, so this is a refusal")
         XCTAssertEqual(harness.log.events.filter { $0.hasPrefix("focus:") }, ["focus:102"])
         XCTAssertFalse(harness.log.events.contains { $0.hasPrefix("state.") })
         XCTAssertFalse(harness.log.events.contains { $0.hasPrefix("warp:") })
@@ -379,6 +457,131 @@ final class PickerFocusRouteTests: XCTestCase {
             want: 102, got: 101, appIsFrontmost: true, isLatestRequest: true, retriesSoFar: 0))
         XCTAssertFalse(FocusStealPolicy.shouldRetry(
             want: 102, got: 101, appIsFrontmost: true, isLatestRequest: true, retriesSoFar: 1))
+    }
+
+    // A window on a space that is not showing, whose app does not list it in
+    // kAXWindows there (kitty): the front-process switch is issued but nothing
+    // can be confirmed yet. The pick is not a failure and nothing is put back;
+    // nothing is committed either, until the space is showing. Then the focus
+    // runs again -- now verifiable -- and commits state, borders and mouse.
+    func test_pick_on_space_not_showing_stands_and_commits_after_the_space_switch() async throws {
+        let harness = await makeHarness()
+        harness.windowController.raiseResults[301] = .unconfirmed
+        // onRefused runs, if at all, before the pick returns.
+        let refused = PickEventLog()
+
+        let result = await pick(301, warpMouse: true, in: harness) {
+            refused.add("refused")
+        }
+
+        XCTAssertEqual(refused.events, [], "the picker must not be told the pick was refused")
+        XCTAssertTrue(result.success, "the pick must not be reported as failed: \(result.message)")
+        XCTAssertNil(result.failure)
+        XCTAssertEqual(harness.log.events.filter { !$0.hasPrefix("borders:") }, ["focus:301"],
+                       "one raise, and no state or mouse until the space is showing")
+        var focusedOnSpace30 = await harness.gridState.getFocusedWindow(spaceID: "30")
+        XCTAssertEqual(focusedOnSpace30, 300, "grid focus is not committed before the switch")
+        XCTAssertTrue(harness.gridFocus.hasPendingFocus(forSpace: "30"))
+
+        // The picker's session has ended; its border sync runs in a detached
+        // task. Let it land before the switch, so it cannot fall between the
+        // events of the confirming focus that are ordered below.
+        await waitFor("the end-of-session border sync", in: harness) { events in
+            events.contains { $0.hasPrefix("borders:") }
+        }
+        XCTAssertEqual(harness.log.events, ["focus:301", "borders:DISP-LEFT:101"],
+                       "before the switch the borders still show the source space's focus")
+
+        // macOS finishes the switch: space 30 is showing on DISP-LEFT, the app
+        // lists the window, and the reconciler gets the space-activated event.
+        var state = harness.stateProvider.state
+        state.displays[0].currentSpaceID = 30
+        state.metadata.activeSpaceID = 30
+        harness.stateProvider.state = state
+        harness.windowController.raiseResults[301] = nil
+        let eventsBefore = harness.log.events.count
+        try await harness.reconciler.handle(
+            .spaceActivated(spaceID: "30", displayUUID: "DISP-LEFT"),
+            context: EventContext(source: .manual(reason: "test"))
+        )
+
+        XCTAssertEqual(Array(harness.log.events.dropFirst(eventsBefore).prefix(4)), [
+            "focus:301",
+            "state.focused:301",
+            "borders:DISP-LEFT:301",
+            "warp:480,540",
+        ])
+        focusedOnSpace30 = await harness.gridState.getFocusedWindow(spaceID: "30")
+        XCTAssertEqual(focusedOnSpace30, 301, "grid focus is committed once the space is showing")
+        XCTAssertFalse(harness.gridFocus.hasPendingFocus(forSpace: "30"))
+        XCTAssertEqual(harness.windowController.depthAtFocus.last, 1,
+                       "the confirming focus runs inside a suppressed action")
+        XCTAssertEqual(harness.reconciler._test_suppressionDepth, 0)
+    }
+
+    // A switch that never came must not let a much later visit to that space
+    // pull focus to the window.
+    func test_pending_space_focus_expires() async {
+        let harness = await makeHarness()
+        harness.windowController.raiseResults[301] = .unconfirmed
+        _ = await pick(301, warpMouse: false, in: harness)
+        harness.windowController.raiseResults[301] = nil
+
+        let late = CFAbsoluteTimeGetCurrent() + GridFocus.pendingSpaceFocusTimeout + 1
+        let confirmed = await harness.gridFocus.confirmPendingFocus(spaceID: "30", now: late)
+
+        XCTAssertFalse(confirmed)
+        XCTAssertEqual(harness.log.events.filter { $0.hasPrefix("focus:") }, ["focus:301"],
+                       "an expired pending focus must not raise the window")
+        XCTAssertFalse(harness.gridFocus.hasPendingFocus(forSpace: "30"))
+    }
+
+    // On a space that IS showing, a raise that could not be confirmed is
+    // reported as its own kind of failure. Nothing is committed, and the
+    // picker is not told to put focus back -- that would undo the pick.
+    func test_unconfirmed_raise_on_showing_space_is_not_a_refusal() async {
+        let harness = await makeHarness()
+        harness.windowController.raiseResults[102] = .unconfirmed
+        // onRefused runs, if at all, before the pick returns.
+        let refused = PickEventLog()
+
+        let result = await pick(102, warpMouse: true, in: harness) {
+            refused.add("refused")
+        }
+
+        XCTAssertEqual(refused.events, [], "the picker must not be told the pick was refused")
+        XCTAssertFalse(result.success)
+        XCTAssertEqual(result.failure, .unconfirmed)
+        XCTAssertEqual(harness.log.events.filter { $0.hasPrefix("focus:") }, ["focus:102"])
+        XCTAssertFalse(harness.log.events.contains { $0.hasPrefix("state.") })
+        XCTAssertFalse(harness.log.events.contains { $0.hasPrefix("warp:") })
+        XCTAssertFalse(harness.gridFocus.hasPendingFocus(forSpace: "10"))
+        let focused = await harness.gridState.getFocusedWindow(spaceID: "10")
+        XCTAssertEqual(focused, 101)
+    }
+
+    // A floating window is not in any cell. It is still focused, recorded and
+    // warped to, and its space's borders are synced; the grid's own cell focus
+    // is left alone. Borders are drawn for grid windows only, so that sync
+    // names the cell's focused window (101) -- the same end state as when the
+    // OS reports a floating window focused (handleFocusChanged).
+    func test_pick_of_floating_window_outside_the_grid() async {
+        let harness = await makeHarness()
+
+        let result = await pick(401, warpMouse: true, in: harness)
+
+        XCTAssertTrue(result.success, result.message)
+        XCTAssertEqual(Array(harness.log.events.prefix(4)), [
+            "focus:401",
+            "state.focused:401",
+            "borders:DISP-LEFT:101",
+            "warp:400,250",
+        ])
+        XCTAssertFalse(harness.log.events.contains { $0.hasPrefix("state.space:") })
+        let space = await harness.gridState.getSpaceReadOnly("10")
+        XCTAssertEqual(space?.focusedCell, "left")
+        XCTAssertEqual(space?.focusedWindow, 0, "the cell focus pointer must not move to a window outside the grid")
+        XCTAssertEqual(space?.cells["left"]?.lastFocusedWid, 101)
     }
 
     // The picker asks for the focus as an ordinary command, and a picker with
@@ -397,5 +600,227 @@ final class PickerFocusRouteTests: XCTestCase {
         )
         XCTAssertFalse(result.success)
         XCTAssertTrue(sessionEnded, "the suppression session must end even when the pick cannot run")
+    }
+}
+
+// What PickerManager does with the window that was focused when the picker
+// opened: which outcomes give focus back to it, and that it never outlives
+// the picker it was saved for.
+@MainActor
+final class PickerManagerRestoreTests: XCTestCase {
+
+    private final class RestoreLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var recorded: [String] = []
+        func add(_ event: String) { lock.withLock { recorded.append(event) } }
+        var events: [String] { lock.withLock { recorded } }
+    }
+
+    private final class RestoreStateWriter: FocusStateWriter, @unchecked Sendable {
+        private let log: RestoreLog
+        init(log: RestoreLog) { self.log = log }
+        func setFocusedWindow(_ windowID: UInt32) async { log.add("state.focused:\(windowID)") }
+        func overrideActiveSpace(_ spaceID: UInt64) async { log.add("state.space:\(spaceID)") }
+    }
+
+    private var scratchDir: URL!
+
+    override func setUp() async throws {
+        scratchDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("picker-restore-tests-\(UUID().uuidString)")
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: scratchDir)
+    }
+
+    // A picker with its restore observed instead of performed, and a history
+    // kept in a scratch file.
+    private func makeManager(log: RestoreLog) -> (PickerManager, RestoreStateWriter) {
+        let history = PickerHistory(filePath: scratchDir.appendingPathComponent("history.json").path)
+        let manager = PickerManager(history: history)
+        let writer = RestoreStateWriter(log: log)
+        manager._test_setRestorePorts(
+            raiseWindow: { pid, windowID in
+                log.add("raise:\(pid):\(windowID)")
+                return true
+            },
+            focusStateWriter: writer
+        )
+        return (manager, writer)
+    }
+
+    private func waitFor(_ event: String, in log: RestoreLog) async {
+        // The bound only ends a hang; no test depends on it elapsing.
+        for _ in 0..<3000 {
+            if log.events.contains(event) { return }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("timed out waiting for \(event); events: \(log.events)")
+    }
+
+    private let before = PickerPreviousWindow(windowID: 101, pid: 42)
+
+    // The command path, refusing every command and recording what it was sent.
+    private final class RefusingRunner: CommandRunning, @unchecked Sendable {
+        private let log: RestoreLog
+        init(log: RestoreLog) { self.log = log }
+        func run(_ command: String) async -> CommandResult {
+            log.add("cmd:\(command)")
+            return .error("refused")
+        }
+    }
+
+    // A window entry as the picker's window source builds it.
+    private func windowItem(_ windowID: UInt32) -> PickerItem {
+        PickerItem(
+            id: "window:\(windowID)",
+            title: "window \(windowID)",
+            metadata: ["action": "focusWindow", "pid": "42", "windowID": "\(windowID)"]
+        )
+    }
+
+    // The whole way from the picker's result: a pick that the command path
+    // refuses restores the window focused when THIS picker opened -- nothing
+    // when it opened with no focused window, whatever an earlier picker saved.
+    func test_refused_pick_restores_only_what_was_focused_when_this_picker_opened() async {
+        let log = RestoreLog()
+        let (manager, _) = makeManager(log: log)
+        let runner = RefusingRunner(log: log)
+        manager.setCommandExecutor(CommandExecutor(runner: runner))
+
+        // An earlier picker saved 101 and was closed without a result (the
+        // toggle). This picker opens with no focused window; its pick is refused.
+        manager.beginSession(warpMouse: false, previous: before)
+        manager.beginSession(warpMouse: false, previous: nil)
+        manager.handleResult(.selected(windowItem(103)))
+        XCTAssertNil(manager._test_previousWindow, "a pick must clear the saved window")
+        await manager._test_lastPickTask?.value
+        XCTAssertEqual(log.events, ["cmd:@focus window 103"],
+                       "a refused pick must not raise a window saved by an earlier picker")
+
+        // The next picker opens with 202 focused: a refused pick restores 202.
+        manager.beginSession(warpMouse: true, previous: PickerPreviousWindow(windowID: 202, pid: 77))
+        manager.handleResult(.selected(windowItem(103)))
+        await manager._test_lastPickTask?.value
+        await waitFor("state.focused:202", in: log)
+        XCTAssertEqual(Array(log.events.dropFirst()), [
+            "cmd:@focus window 103 --mouse",
+            "raise:77:202",
+            "state.focused:202",
+        ])
+
+        // That restore used the saved window up: a later picker that opens
+        // with no focused window and is refused restores nothing.
+        manager.beginSession(warpMouse: false, previous: nil)
+        manager.handleResult(.selected(windowItem(103)))
+        await manager._test_lastPickTask?.value
+        XCTAssertEqual(log.events.count, 5, "events: \(log.events)")
+        XCTAssertEqual(log.events.last, "cmd:@focus window 103")
+    }
+
+    // Refused before anything was raised: focus goes back to the window that
+    // had it when the picker opened, and StateManager is told.
+    func test_real_refusal_restores_the_window_focused_before() async {
+        let log = RestoreLog()
+        let (manager, _) = makeManager(log: log)
+        var sessionEnded = false
+
+        let result = await manager.focusPicked(
+            windowID: 103,
+            warpMouse: false,
+            previous: before,
+            submit: { _ in .error("window 103 is minimized") },
+            endSession: {
+                // The restore happens while the picker's session is open.
+                XCTAssertEqual(log.events.first, "raise:42:101")
+                sessionEnded = true
+            }
+        )
+
+        XCTAssertEqual(result.failure, .refused)
+        XCTAssertTrue(sessionEnded)
+        await waitFor("state.focused:101", in: log)
+        XCTAssertEqual(log.events, ["raise:42:101", "state.focused:101"])
+    }
+
+    // The raise was issued but could not be confirmed: the pick stands.
+    // Raising the old window again would undo what the user chose.
+    func test_unconfirmed_raise_does_not_restore_the_window_focused_before() async {
+        let log = RestoreLog()
+        let (manager, _) = makeManager(log: log)
+        var sessionEnded = false
+
+        let result = await manager.focusPicked(
+            windowID: 301,
+            warpMouse: false,
+            previous: before,
+            submit: { _ in .unconfirmed("focus of window 301 was issued but could not be confirmed") },
+            endSession: { sessionEnded = true }
+        )
+
+        XCTAssertEqual(result.failure, .unconfirmed)
+        XCTAssertTrue(sessionEnded)
+        // A restore raises before focusPicked returns, so its absence shows now.
+        XCTAssertEqual(log.events, [], "nothing may be raised or recorded after an unconfirmed pick")
+    }
+
+    // The saved window belongs to one picker: every open replaces it (also
+    // with "none", as when pick.show runs with no focused window), and every
+    // result -- a pick or a cancel -- uses it up.
+    func test_saved_window_is_replaced_on_every_open_and_cleared_by_every_result() async {
+        let log = RestoreLog()
+        let (manager, _) = makeManager(log: log)
+
+        // A pick ends the first picker. Its saved window is gone afterwards.
+        manager.beginSession(warpMouse: false, previous: before)
+        XCTAssertEqual(manager._test_previousWindow, before)
+        manager.handleResult(.selected(PickerItem(id: "test:no-action", title: "no action")))
+        XCTAssertNil(manager._test_previousWindow, "a pick must clear the saved window")
+
+        // A picker that was closed without a result (the toggle) leaves its
+        // window saved. The next picker opens with no focused window and is
+        // cancelled: the earlier picker's window must not be restored.
+        manager.beginSession(warpMouse: false, previous: before)
+        manager.beginSession(warpMouse: false, previous: nil)
+        XCTAssertNil(manager._test_previousWindow, "an open with no focused window must clear the saved one")
+        manager.handleResult(.cancelled)
+        XCTAssertEqual(log.events, [], "a cancel must not restore a window saved by an earlier picker")
+
+        // A stale window is replaced by the one focused when THIS picker opens.
+        manager.beginSession(warpMouse: false, previous: before)
+        manager.beginSession(warpMouse: false, previous: PickerPreviousWindow(windowID: 202, pid: 77))
+        manager.handleResult(.cancelled)
+        await waitFor("state.focused:202", in: log)
+        XCTAssertEqual(log.events, ["raise:77:202", "state.focused:202"])
+        XCTAssertNil(manager._test_previousWindow, "a cancel must clear the saved window")
+    }
+
+    // What each way of opening the picker hands to show(): the focused window
+    // and its pid, or nothing when there is no usable one.
+    func test_previous_window_is_read_from_the_focused_window() {
+        var state = WindowManagerState()
+        XCTAssertNil(PickerPreviousWindow.focused(in: state))
+
+        var window = WindowState(id: 101)
+        window.pid = 42
+        state.windows["101"] = window
+        state.metadata.focusedWindowID = 101
+        XCTAssertEqual(PickerPreviousWindow.focused(in: state), before)
+
+        state.metadata.focusedWindowID = 999
+        XCTAssertNil(PickerPreviousWindow.focused(in: state), "a focused window the state does not know has no pid to raise")
+
+        // A window with no process cannot be raised: nothing to go back to.
+        state.windows["999"] = WindowState(id: 999)
+        state.windows["999"]?.pid = 0
+        XCTAssertNil(PickerPreviousWindow.focused(in: state))
+
+        // Window ID 0 means "no window", even if the state has such an entry.
+        var zero = WindowState(id: 0)
+        zero.pid = 42
+        state.windows["0"] = zero
+        state.metadata.focusedWindowID = 0
+        XCTAssertNil(PickerPreviousWindow.focused(in: state))
     }
 }

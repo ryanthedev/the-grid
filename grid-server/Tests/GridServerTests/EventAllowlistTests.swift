@@ -128,6 +128,12 @@ final class EventAllowlistTests: XCTestCase {
         "focus.move", "focus.prune", "focus.restore.stale",
         "focus.restore.byidx",
         "focus.window", "focus.window.refused",
+        // #55: a focus of a window on a space that is not showing waits for
+        // that space (pending), then is committed (confirmed) or dropped when
+        // the switch never came (pending.expired). A confirm that fails logs
+        // warn.focus with reason pending_confirm_failed.
+        "focus.window.confirmed", "focus.window.pending",
+        "focus.window.pending.expired",
 
         // An external app-activation focus assertion declined because a grid
         // action owned focus; its wid is derived from a lagged app-level API.

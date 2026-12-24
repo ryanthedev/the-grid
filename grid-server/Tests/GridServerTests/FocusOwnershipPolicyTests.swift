@@ -74,6 +74,53 @@ final class FocusOwnershipPolicyTests: XCTestCase {
         XCTAssertFalse(classifyFocusResult(outcome))
     }
 
+    // MARK: - #55 three-way raise classification
+
+    // A window on a space that is not showing: the front-process switch
+    // landed, but the app does not list the window, so there is no element.
+    // Something was issued -- this must not read as "nothing happened".
+    func test_classify_raise_front_switch_without_ax_element_is_unconfirmed() {
+        let outcome = FocusRaiseOutcome(
+            psnResolved: true,
+            slpsFrontSucceeded: true,
+            axElementPresent: false,
+            axRaiseSucceeded: false
+        )
+        XCTAssertEqual(classifyFocusRaise(outcome), .unconfirmed)
+        XCTAssertFalse(classifyFocusResult(outcome))
+    }
+
+    func test_classify_raise_nothing_landed_is_not_issued() {
+        XCTAssertEqual(classifyFocusRaise(FocusRaiseOutcome(
+            psnResolved: false,
+            slpsFrontSucceeded: false,
+            axElementPresent: false,
+            axRaiseSucceeded: false
+        )), .notIssued)
+        XCTAssertEqual(classifyFocusRaise(FocusRaiseOutcome(
+            psnResolved: true,
+            slpsFrontSucceeded: false,
+            axElementPresent: true,
+            axRaiseSucceeded: false
+        )), .notIssued)
+    }
+
+    // confirmed is exactly what classifyFocusResult calls success, for every
+    // combination of the native steps.
+    func test_classify_raise_confirmed_matches_bool_classification() {
+        let flags = [false, true]
+        for psn in flags { for slps in flags { for element in flags { for raise in flags { for front in flags {
+            let outcome = FocusRaiseOutcome(
+                psnResolved: psn,
+                slpsFrontSucceeded: slps,
+                axElementPresent: element,
+                axRaiseSucceeded: raise,
+                windowConfirmedFront: front
+            )
+            XCTAssertEqual(classifyFocusRaise(outcome) == .confirmed, classifyFocusResult(outcome))
+        } } } } }
+    }
+
     // MARK: - DW-3.3 (#8) empty-cell skip
 
     func test_DW_3_3_skip_empty_selects_next_nonempty() {

@@ -167,8 +167,11 @@ class BFDManager: NSObject {
 
         // Fallback: legacy handling for @pick (in case router not yet ready)
         if command == "@pick" {
-            DispatchQueue.main.async {
-                PickerManager.shared.show()
+            Task { @MainActor in
+                // Like every way of opening the picker: hand it the window
+                // focused now, so a cancel or refused pick restores that one.
+                let previous = PickerPreviousWindow.focused(in: await StateManager.shared.getState())
+                PickerManager.shared.show(previous: previous)
             }
         } else {
             jlog("bfd.err.internal", data: [

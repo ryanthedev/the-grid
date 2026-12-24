@@ -5,15 +5,33 @@ import CoreGraphics
 // MARK: - Command Result
 
 struct CommandResult: Sendable {
+
+    // Why a command did not succeed. The two differ in what the caller may do
+    // next: after `refused` nothing has changed and it is safe to put things
+    // back; after `unconfirmed` the command already acted on the window server.
+    enum Failure: Sendable {
+        // Stopped before acting: bad input, a target that cannot be used, or
+        // a request the window server did not take.
+        case refused
+        // A focus was issued, but accessibility could not confirm it.
+        case unconfirmed
+    }
+
     let success: Bool
     let message: String
+    // nil exactly when success is true.
+    let failure: Failure?
 
     static func ok(_ message: String = "") -> CommandResult {
-        CommandResult(success: true, message: message)
+        CommandResult(success: true, message: message, failure: nil)
     }
 
     static func error(_ message: String) -> CommandResult {
-        CommandResult(success: false, message: message)
+        CommandResult(success: false, message: message, failure: .refused)
+    }
+
+    static func unconfirmed(_ message: String) -> CommandResult {
+        CommandResult(success: false, message: message, failure: .unconfirmed)
     }
 }
 
@@ -223,6 +241,9 @@ class GridCommandRouter {
             }
         } catch {
             jlog("cmd.err", data: ["domain": parsed.domain, "action": parsed.action, "err": "\(error)"])
+            if case GridFocusError.focusUnconfirmed = error {
+                return .unconfirmed(error.localizedDescription)
+            }
             return .error(error.localizedDescription)
         }
     }
@@ -412,8 +433,12 @@ class GridCommandRouter {
                 return .error("missing or invalid window ID")
             }
             let opts = MoveFocusOpts(warpMouse: cmd.flags.contains("mouse"))
-            let focused = try await gridFocus.focusWindow(windowID, opts: opts)
-            return .ok("focused window \(focused)")
+            switch try await gridFocus.focusWindow(windowID, opts: opts) {
+            case .focused:
+                return .ok("focused window \(windowID)")
+            case .awaitingSpaceSwitch(let spaceID):
+                return .ok("switching to space \(spaceID) for window \(windowID)")
+            }
 
         default:
             return .error("unknown focus action: \(cmd.action)")
@@ -721,15 +746,11 @@ class GridCommandRouter {
             }
         }
 
-        // 3. Save focused window for cancel restoration, then show the picker
-        let state = await stateManager.getState()
-        let focusedWID = state.metadata.focusedWindowID
-        let focusedPID: pid_t? = focusedWID.flatMap { state.windows[String($0)]?.pid }
+        // 3. Show the picker, handing it the focused window to restore on a
+        //    cancel or a refused pick
+        let previous = PickerPreviousWindow.focused(in: await stateManager.getState())
         await MainActor.run {
-            if let wid = focusedWID, let pid = focusedPID {
-                PickerManager.shared.savePreviousWindow(windowID: wid, pid: pid)
-            }
-            PickerManager.shared.show(warpMouse: warpMouse)
+            PickerManager.shared.show(warpMouse: warpMouse, previous: previous)
         }
         return .ok("picker shown")
     }

@@ -24,8 +24,10 @@ class PickerHistory {
 
     // MARK: - Init / Load
 
-    init() {
-        filePath = thegridStateDir + "/picker-history.json"
+    // filePath: where the history is kept. Tests pass a scratch file so they
+    // never touch the user's history.
+    init(filePath: String = thegridStateDir + "/picker-history.json") {
+        self.filePath = filePath
     }
 
     /// Load from disk. Returns fresh history if file missing or corrupt.
@@ -169,7 +171,7 @@ class PickerHistory {
 
         // Ensure state directory exists
         try? FileManager.default.createDirectory(
-            atPath: thegridStateDir,
+            atPath: (filePath as NSString).deletingLastPathComponent,
             withIntermediateDirectories: true
         )
 
