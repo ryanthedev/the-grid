@@ -210,6 +210,9 @@ final class GridGeometrySnapshotTests: XCTestCase {
             ),
         ]
 
+        // Focus is on the secondary display, not the main one
+        wmState.metadata.activeDisplayUUID = "DISP-2"
+
         var space10 = GridSpaceStateData()
         space10.spaceId = "10"
         space10.currentLayoutId = "single"
@@ -235,6 +238,7 @@ final class GridGeometrySnapshotTests: XCTestCase {
 
         XCTAssertEqual(result["revision"] as? Int, 3)
         XCTAssertEqual(result["borderWindowIDs"] as? [Int], [555])
+        XCTAssertEqual(result["activeDisplayUUID"] as? String, "DISP-2")
 
         let displays = try XCTUnwrap(result["displays"] as? [[String: Any]])
         XCTAssertEqual(displays.count, 2)

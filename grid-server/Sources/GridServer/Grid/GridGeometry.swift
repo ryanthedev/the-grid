@@ -69,6 +69,8 @@ struct GridGeometrySnapshot: Codable, Sendable, Equatable {
     let revision: Int
     let displays: [GridDisplayGeometry]
     let borderWindowIDs: [UInt32]
+    /// Display holding keyboard focus. Omitted from the JSON when no display is known to be active.
+    var activeDisplayUUID: String? = nil
 }
 
 // MARK: - Monotonic Revision Counter & Change Event Broadcaster
@@ -233,7 +235,8 @@ enum GridGeometrySnapshotBuilder {
         return GridGeometrySnapshot(
             revision: revision,
             displays: displaySnapshots,
-            borderWindowIDs: borderWindowIDs
+            borderWindowIDs: borderWindowIDs,
+            activeDisplayUUID: wmState.metadata.activeDisplayUUID
         )
     }
 

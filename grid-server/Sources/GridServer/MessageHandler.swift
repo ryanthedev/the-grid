@@ -1595,7 +1595,7 @@ completion(Response(id: request.id, result: AnyCodable(["success": true])))
             }
         }
 
-        // grid.geometry.snapshot -- {} -> { revision, displays: [...], borderWindowIDs: [...] }
+        // grid.geometry.snapshot -- {} -> { revision, displays: [...], borderWindowIDs: [...], activeDisplayUUID? }
         register(method: "grid.geometry.snapshot") { [weak self] request, completion in
             Task {
                 // Retry up to 2 times if the geometry revision changes mid-capture
