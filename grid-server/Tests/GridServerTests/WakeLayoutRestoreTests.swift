@@ -23,12 +23,17 @@ import XCTest
 // tick count observed at call time. tickAtCall >= 1 proves the validator's
 // validate() body completed before refreshAllDisplays was invoked.
 final class StubGridApply: GridApply, @unchecked Sendable {
-    var callCount = 0
+    // Tests poll callCount while the reconciler's task may still write it.
+    private let lock = NSLock()
+    private var calls = 0
+    var callCount: Int {
+        lock.withLock { calls }
+    }
     var tickAtCall: Int = -1
     weak var validatorForOrdering: StateValidator?
 
     override func refreshAllDisplays(displayFilter: String? = nil) async -> [GridDisplayError] {
-        callCount += 1
+        lock.withLock { calls += 1 }
         if let validator = validatorForOrdering {
             tickAtCall = await validator.peekHeartbeatTickCount()
         }

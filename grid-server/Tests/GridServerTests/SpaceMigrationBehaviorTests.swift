@@ -251,7 +251,13 @@ final class SpaceMigrationBehaviorTests: XCTestCase {
         XCTAssertEqual(stubApply.callCount, 0, "reapply must be debounced, not immediate")
 
         // Wait for the debounced reapply itself. The timeout only ends a hang.
-        _ = await eventually { stubApply.callCount >= 1 }
+        let reapplied = await eventually { stubApply.callCount >= 1 }
+        XCTAssertTrue(reapplied, "the debounced reapply must arrive")
+
+        // Settle time for the "exactly once" assertion below: a second
+        // debounced reapply would land within the 300 ms debounce. Too short a
+        // pause can only hide a second reapply, never fail a healthy run.
+        try? await Task.sleep(nanoseconds: 600_000_000)
 
         XCTAssertEqual(stubApply.callCount, 1,
             "geometry change reapplies layouts once after the debounce (DW-2.7)")

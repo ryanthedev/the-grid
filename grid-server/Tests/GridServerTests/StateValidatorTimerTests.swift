@@ -81,21 +81,16 @@ private final class BlockingStateProvider: StateProvider, @unchecked Sendable {
 
 private final class RecordedEvents: @unchecked Sendable {
     private let lock = NSLock()
-    private var items: [(ev: String, ts: TimeInterval)] = []
+    private var items: [String] = []
 
     func append(_ ev: String) {
-        let now = Date().timeIntervalSinceReferenceDate
         lock.withLock {
-            items.append((ev, now))
+            items.append(ev)
         }
     }
 
     func count(of ev: String) -> Int {
-        lock.withLock { items.filter { $0.ev == ev }.count }
-    }
-
-    func timestamps(of ev: String) -> [TimeInterval] {
-        lock.withLock { items.filter { $0.ev == ev }.map(\.ts) }
+        lock.withLock { items.filter { $0 == ev }.count }
     }
 
     func reset() {
