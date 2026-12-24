@@ -103,6 +103,20 @@ private final class RecordedEvents: @unchecked Sendable {
     }
 }
 
+// Wall clock that moves only when the test says so.
+private final class ManualClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: TimeInterval = 1_000
+
+    var now: TimeInterval {
+        lock.withLock { value }
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.withLock { value += seconds }
+    }
+}
+
 final class StateValidatorTimerTests: XCTestCase {
 
     // Overlapping 30s ticks must be skipped with `validate.skip.busy` while a
@@ -135,8 +149,9 @@ final class StateValidatorTimerTests: XCTestCase {
         // Wait until the first timer tick claims the slot and blocks in getState().
         await provider.waitForFirstCallToEnter()
 
-        // Let ~5 timer intervals elapse while the first tick is still in flight.
-        try await Task.sleep(nanoseconds: 220_000_000)
+        // Wait for the timer itself to report overlapping ticks while the first
+        // one is still in flight. The timeout only ends a hang.
+        _ = await eventually { events.count(of: "validate.skip.busy") >= 2 }
 
         // Overlapping ticks must NOT have called getState() or queued tasks.
         XCTAssertEqual(
@@ -153,7 +168,15 @@ final class StateValidatorTimerTests: XCTestCase {
         await validator.stop()
         provider.releaseFirstCall()
 
-        // Give the finishing tick time to complete.
+        // Wait for the stalled tick to finish.
+        let stalledTickFinished = await eventually {
+            await validator.peekHeartbeatTickCount() >= 1
+        }
+        XCTAssertTrue(stalledTickFinished, "The stalled tick must finish once released")
+
+        // Settle time for the negative assertion below: a queued backlog tick
+        // would drain here. Too short a pause can only hide a backlog, never
+        // fail a healthy run.
         try await Task.sleep(nanoseconds: 50_000_000)
 
         let tickCount = await validator.peekHeartbeatTickCount()
@@ -168,7 +191,11 @@ final class StateValidatorTimerTests: XCTestCase {
     }
 
     // Even after a multi-interval stall, resuming normal ticks must never cause
-    // srv.alive to burst faster than the configured cadence (2 * validationInterval).
+    // srv.alive to burst faster than the configured cadence (1.5 * validationInterval).
+    //
+    // The real timer drives the ticks; only the validator's wall clock is held
+    // by the test. That makes the bound exact: however many ticks run, srv.alive
+    // may be emitted again only once the clock has moved a full cadence.
     func testSrvAliveNeverBurstsAfterStall() async throws {
         let events = RecordedEvents()
         JSONLogger.shared._test_observer = { ev in
@@ -176,7 +203,8 @@ final class StateValidatorTimerTests: XCTestCase {
         }
         defer { JSONLogger.shared._test_observer = nil }
 
-        let interval: TimeInterval = 0.05
+        let interval: TimeInterval = 0.02
+        let clock = ManualClock()
         let gridState = GridState()
         let provider = BlockingStateProvider(blockFirstCall: true)
         let validator = StateValidator(
@@ -185,32 +213,51 @@ final class StateValidatorTimerTests: XCTestCase {
             connectionID: 0,
             validationInterval: interval,
             timerLeeway: .milliseconds(2),
-            debugLogging: false
+            debugLogging: false,
+            now: { clock.now }
         )
 
         await validator.start()
 
-        // Stall the first tick across ~4 intervals.
+        // Stall the first tick until the timer has skipped overlapping ticks.
         await provider.waitForFirstCallToEnter()
-        try await Task.sleep(nanoseconds: 200_000_000)
+        let stalled = await eventually { events.count(of: "validate.skip.busy") >= 2 }
+        XCTAssertTrue(stalled, "The first tick must stall across overlapping timer ticks")
         provider.releaseFirstCall()
 
-        // Let normal ticks run for ~350ms (~7 intervals -> ~3-4 srv.alive max).
-        try await Task.sleep(nanoseconds: 350_000_000)
-        await validator.stop()
-
-        let aliveTimes = events.timestamps(of: "srv.alive")
-        XCTAssertGreaterThanOrEqual(
-            aliveTimes.count, 1,
-            "srv.alive should emit once normal ticks resume"
+        // Ticks resume while the clock stands still. The first even tick emits
+        // srv.alive; none of the following ones may.
+        let resumed = await eventually { await validator.peekHeartbeatTickCount() >= 6 }
+        XCTAssertTrue(resumed, "Normal ticks must resume after the stall")
+        XCTAssertEqual(
+            events.count(of: "srv.alive"), 1,
+            "srv.alive bursted: ticks within one cadence window must emit it once"
         )
-        for i in 1..<aliveTimes.count {
-            let delta = aliveTimes[i] - aliveTimes[i - 1]
-            XCTAssertGreaterThanOrEqual(
-                delta, interval * 1.4,
-                "srv.alive bursted too quickly: delta=\(delta)s for interval=\(interval)s"
-            )
+
+        // Just short of the cadence: still nothing, however many ticks run.
+        clock.advance(by: interval * 1.4)
+        var ticksAtAdvance = await validator.peekHeartbeatTickCount()
+        var ticked = await eventually {
+            await validator.peekHeartbeatTickCount() >= ticksAtAdvance + 3
         }
+        XCTAssertTrue(ticked, "Ticks must keep running")
+        XCTAssertEqual(
+            events.count(of: "srv.alive"), 1,
+            "srv.alive bursted: emitted before the cadence elapsed"
+        )
+
+        // Past a full cadence since the last srv.alive: exactly one more.
+        clock.advance(by: interval * 0.2)
+        ticksAtAdvance = await validator.peekHeartbeatTickCount()
+        ticked = await eventually {
+            await validator.peekHeartbeatTickCount() >= ticksAtAdvance + 5
+        }
+        await validator.stop()
+        XCTAssertTrue(ticked, "Ticks must keep running")
+        XCTAssertEqual(
+            events.count(of: "srv.alive"), 2,
+            "srv.alive must emit once per elapsed cadence, and only once"
+        )
     }
 
     // Rapid back-to-back direct validate(wmState:) calls (e.g. wake storms)

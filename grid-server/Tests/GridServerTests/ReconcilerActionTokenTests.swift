@@ -85,8 +85,8 @@ final class ReconcilerActionTokenTests: XCTestCase {
 
         // Ending the session drains the queue (replay runs in a detached Task).
         reconciler.endAction(token, syncBorders: false)
-        // Give the detached replay task a moment to drain.
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        // Wait for the detached replay task to drain. The timeout only ends a hang.
+        _ = await eventually { await reconciler._test_suppressedQueueCount == 0 }
         let drainedCount = await reconciler._test_suppressedQueueCount
         XCTAssertEqual(drainedCount, 0,
             "queue drained on return to depth 0")

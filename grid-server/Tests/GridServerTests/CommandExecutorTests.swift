@@ -55,12 +55,18 @@ final class CommandExecutorTests: XCTestCase {
         let runner = RecordingRunner()
         let executor = CommandExecutor(runner: runner)
 
+        let (enqueued, enqueuedSignal) = AsyncStream<String>.makeStream()
+        executor._test_onEnqueued = { enqueuedSignal.yield($0) }
+        var enqueuedCommands = enqueued.makeAsyncIterator()
+
         // Submit 4 commands "concurrently" — each in its own task, all racing.
         await withTaskGroup(of: Void.self) { group in
             for cmd in ["a", "b", "c", "d"] {
                 group.addTask { _ = await executor.submit(cmd) }
-                // Small stagger so submission order is well-defined a→b→c→d.
-                try? await Task.sleep(nanoseconds: 200_000)
+                // Start the next task only once this command holds its place
+                // in the queue, so submission order is exactly a→b→c→d however
+                // the tasks are scheduled.
+                _ = await enqueuedCommands.next()
             }
         }
 

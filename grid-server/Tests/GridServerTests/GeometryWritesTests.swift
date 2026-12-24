@@ -373,7 +373,11 @@ final class GeometryWritesTests: XCTestCase {
         await reconciler._test_setAXWindowIDs { _ in [100] }
 
         await reconciler._test_handle(.windowMoved(windowID: 100, frame: win.frame))
-        try await Task.sleep(for: .milliseconds(4000))
+        // The move schedules a debounced sweep; wait for its effect. The
+        // timeout only ends a hang.
+        _ = await eventually {
+            await gridState.findSpaceContaining(windowID: 100) == "2"
+        }
 
         let space = await gridState.findSpaceContaining(windowID: 100)
         XCTAssertEqual(space, "2")

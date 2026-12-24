@@ -315,7 +315,11 @@ final class WindowAdoptionIntegrationTests: XCTestCase {
 
         TileOverrides.set(["iPhone Mirroring"])
         reconciler.handleConfigReload()
-        try await Task.sleep(for: .milliseconds(4000))
+        // The reload schedules a debounced sweep; wait for its effect. The
+        // timeout only ends a hang.
+        _ = await eventually {
+            await gridState.findSpaceContaining(windowID: 1200) != nil
+        }
 
         let tiled = await gridState.findSpaceContaining(windowID: 1200)
         XCTAssertEqual(tiled, "100", "reload adopts it without a hotkey or window move")

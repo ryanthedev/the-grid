@@ -42,6 +42,11 @@ final class CommandExecutor {
     // this at most 1; it is logged on each exec for the DW-1.1 inflight check.
     private var inflight: Int = 0
 
+    // Test-only hook: called with the command right after it is enqueued for
+    // the consumer. Lets a test submit its next command only once the previous
+    // one holds its place in the queue. Nil in production (the default).
+    var _test_onEnqueued: ((String) -> Void)?
+
     init(runner: CommandRunning) {
         self.runner = runner
         var continuation: AsyncStream<Item>.Continuation!
@@ -57,6 +62,7 @@ final class CommandExecutor {
         await withCheckedContinuation { (continuation: CheckedContinuation<CommandResult, Never>) in
             jlog("cmd.submit", data: ["cmd": command])
             yield.yield(Item(command: command, continuation: continuation))
+            _test_onEnqueued?(command)
         }
     }
 

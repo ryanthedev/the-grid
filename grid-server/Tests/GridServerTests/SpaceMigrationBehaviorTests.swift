@@ -250,8 +250,8 @@ final class SpaceMigrationBehaviorTests: XCTestCase {
         // Before the debounce elapses, no reapply yet.
         XCTAssertEqual(stubApply.callCount, 0, "reapply must be debounced, not immediate")
 
-        // Wait past the debounce window.
-        try await Task.sleep(for: .milliseconds(450))
+        // Wait for the debounced reapply itself. The timeout only ends a hang.
+        _ = await eventually { stubApply.callCount >= 1 }
 
         XCTAssertEqual(stubApply.callCount, 1,
             "geometry change reapplies layouts once after the debounce (DW-2.7)")

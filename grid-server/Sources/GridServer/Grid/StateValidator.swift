@@ -78,6 +78,10 @@ actor StateValidator {
     // deduplicate state.
     private let debugLogging: Bool
 
+    // Wall clock for the srv.alive minimum-interval guard. Injectable so tests
+    // can hold time still instead of depending on how fast real ticks arrive.
+    private let now: @Sendable () -> TimeInterval
+
     // Track consecutive AX-orphan detections per window.
     // A window must be orphaned for 2+ consecutive cycles before pruning
     // to avoid false positives during transient states (app launch, window creation).
@@ -111,7 +115,8 @@ actor StateValidator {
         validationInterval: TimeInterval = 30.0,
         timerLeeway: DispatchTimeInterval? = nil,
         debugLogging: Bool = ProcessInfo.processInfo.environment["THEGRID_VALIDATE_DEBUG"] == "1",
-        axWindowIDsProvider: (@Sendable (pid_t) -> Set<UInt32>?)? = nil
+        axWindowIDsProvider: (@Sendable (pid_t) -> Set<UInt32>?)? = nil,
+        now: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSinceReferenceDate }
     ) {
         self.gridState = gridState
         self.stateProvider = stateProvider
@@ -125,6 +130,7 @@ actor StateValidator {
         }
         self.debugLogging = debugLogging
         self.axWindowIDsProvider = axWindowIDsProvider ?? { AXWindowOracle.windowIDs(pid: $0) }
+        self.now = now
     }
 
     deinit {
@@ -313,10 +319,10 @@ actor StateValidator {
         // calls can never burst srv.alive faster than the configured cadence.
         heartbeatTickCount += 1
         if HeartbeatScheduler.shouldEmit(tickCount: heartbeatTickCount) {
-            let now = Date().timeIntervalSinceReferenceDate
+            let currentTime = now()
             let minHeartbeatInterval = validationInterval * 1.5
-            if lastHeartbeatAt == nil || (now - lastHeartbeatAt!) >= minHeartbeatInterval {
-                lastHeartbeatAt = now
+            if lastHeartbeatAt == nil || (currentTime - lastHeartbeatAt!) >= minHeartbeatInterval {
+                lastHeartbeatAt = currentTime
                 jlog("srv.alive", data: [
                     "heap_mb": Int(HeapReader.readHeapMb()),
                     "focused_wid": Int(wmState.metadata.focusedWindowID ?? 0),
